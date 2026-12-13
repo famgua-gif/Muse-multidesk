@@ -550,7 +550,19 @@ async function openSettings() {
     });
     dirRow.append(dirLabel, pickDir);
 
-    body.append(field('Theme', theme), field('Download folder', dirRow));
+    // Google offers a passkey on its sign-in page. Windows refuses the platform
+    // authenticator for an unsigned exe, so the popup gets the native "insert
+    // your security key" dialog with no way past it. With this on, the popup
+    // reports no authenticator and Google falls back to a password.
+    const passkeyRow = el('div', 'inline');
+    const passkeyBox = document.createElement('input');
+    passkeyBox.type = 'checkbox';
+    passkeyBox.checked = s.noPasskey !== false;
+    const passkeyLabel = el('div', 'hint', 'Login Google pakai password (matikan passkey)');
+    passkeyLabel.style.flex = '1';
+    passkeyRow.append(passkeyBox, passkeyLabel);
+
+    body.append(field('Theme', theme), field('Download folder', dirRow), field('Google sign-in', passkeyRow));
 
     // ── bundled / own exits ────────────────────────────────
     const seedBox = el('div', 'seedbox');
@@ -702,6 +714,7 @@ async function openSettings() {
       await window.api.saveSettings({
         theme: theme.value,
         downloads: dirLabel.dataset.value || s.downloads || '',
+        noPasskey: passkeyBox.checked,
       });
       hideModal();
     });

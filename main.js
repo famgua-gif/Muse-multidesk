@@ -836,12 +836,29 @@ function popupLog(line) {
   } catch {}
 }
 
+ipcMain.on('popup:passkey-blocked', (_e, what) => {
+  popupLog(`passkey ${what} suppressed -> password path`);
+});
+
 // Muse does not hand the final URL to window.open. It opens about:blank, keeps
 // the handle, then writes into it or navigates it. Rejecting anything that is not
 // http(s) therefore denies the one call that must succeed, window.open returns
 // null, and the app prints its own "allow pop-ups" toast. Allow the blank/blob
 // cases too; log the verdict so the next failure is readable instead of guessed.
 const POPUP_OK = /^(https?:\/\/|about:blank$|about:srcdoc$|blob:|data:text\/html)/i;
+
+// Windows will not use the platform authenticator for an unsigned exe, so a
+// page that asks for a passkey gets the native "insert your security key"
+// dialog instead of Windows Hello or a password. popup-preload.js neutralises
+// the page's WebAuthn surface so Google falls back to password. Off switch for
+// accounts that really do need a security key.
+function passkeyDisabled() {
+  try {
+    return store.settings().noPasskey !== false;
+  } catch {
+    return true;
+  }
+}
 
 function popupHandler(wc) {
   wc.setWindowOpenHandler(({ url, disposition, frameName }) => {
@@ -858,6 +875,7 @@ function popupHandler(wc) {
           minHeight: 520,
           autoHideMenuBar: true,
           backgroundColor: '#12131a',
+          ...(passkeyDisabled() ? { webPreferences: { preload: path.join(__dirname, 'popup-preload.js') } } : {}),
         },
       };
     }
