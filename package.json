@@ -1,0 +1,14 @@
+{
+  "name": "muse-launcher-desktop",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Multi-account muse.ai desktop launcher: isolated WebView sessions, per-account proxy, fullscreen",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0"
+  }
+}

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+    <title>Muse Launcher</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <aside id="side">
+      <div class="brand">
+        <span class="dot"></span>
+        <strong>Muse Launcher</strong>
+      </div>
+      <input id="search" type="search" placeholder="Search name or tag" autocomplete="off" />
+      <div id="list"></div>
+      <div class="side-foot">
+        <button id="add" class="primary">+ New account</button>
+        <button id="settings">Settings</button>
+      </div>
+    </aside>
+
+    <main id="stage">
+      <div id="bar">
+        <span id="title">No account selected</span>
+        <span class="spacer"></span>
+        <span id="status" class="muted"></span>
+        <button id="reload" title="Reload">Reload</button>
+        <button id="full" title="Fullscreen">Fullscreen</button>
+      </div>
+      <div id="view">
+        <div id="empty">
+          <h1>Muse Launcher</h1>
+          <p>Every account runs in its own isolated session with its own proxy.</p>
+          <p class="muted">Press <b>+ New account</b> to start.</p>
+        </div>
+      </div>
+    </main>
+
+    <div id="modal" class="hidden">
+      <div class="sheet">
+        <header>
+          <h2 id="modalTitle">Account</h2>
+          <button id="modalClose" class="ghost">Close</button>
+        </header>
+        <div id="modalBody"></div>
+      </div>
+    </div>
+
+    <script src="app.js"></script>
+  </body>
+</html>
