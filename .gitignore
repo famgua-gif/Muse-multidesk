@@ -2,3 +2,4 @@ node_modules/
 dist/
 *.log
 upload.ps1
+upload_resp.json
