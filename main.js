@@ -751,13 +751,56 @@ app.on('login', (event, webContents, _details, authInfo, callback) => {
   }
 });
 
-app.on('web-contents-created', (_e, wc) => {
-  if (wc.getType() === 'webview') {
-    wc.setWindowOpenHandler(({ url }) => {
-      if (/^https?:/i.test(url)) shell.openExternal(url);
-      return { action: 'deny' };
-    });
+// Muse opens its connection page with window.open and then talks to that window
+// from the opener. Sending it to the system browser severs the conversation, and
+// the site reports the result as a blocked pop-up. Trusted origins therefore get
+// a real child window that inherits this webview's session, so it also inherits
+// the account's exit. Everything else still leaves for the default browser.
+const POPUP_OK = /^https?:\/\/([a-z0-9-]+\.)*(muse\.ai|meta\.ai|facebook\.com)$/i;
+
+function isTrustedPopup(url) {
+  try {
+    return POPUP_OK.test(new URL(url).origin);
+  } catch {
+    return false;
   }
+}
+
+function popupHandler(wc) {
+  wc.setWindowOpenHandler(({ url }) => {
+    if (isTrustedPopup(url)) {
+      return {
+        action: 'allow',
+        outlivesOpener: false,
+        overrideBrowserWindowOptions: {
+          width: 560,
+          height: 760,
+          minWidth: 420,
+          minHeight: 520,
+          autoHideMenuBar: true,
+          backgroundColor: '#12131a',
+        },
+      };
+    }
+    if (/^https?:/i.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  wc.on('did-create-window', (child) => {
+    child.setMenuBarVisibility(false);
+    // A popup that navigates to a link the user clicked should not silently
+    // become a second full site inside a small frame.
+    child.webContents.on('will-navigate', (e, target) => {
+      if (!isTrustedPopup(target)) {
+        e.preventDefault();
+        if (/^https?:/i.test(target)) shell.openExternal(target);
+      }
+    });
+    popupHandler(child.webContents);
+  });
+}
+
+app.on('web-contents-created', (_e, wc) => {
+  if (wc.getType() === 'webview') popupHandler(wc);
 });
 
 // A dead upstream socket must never surface as a crash dialog. Chromium already
