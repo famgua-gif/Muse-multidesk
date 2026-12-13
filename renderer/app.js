@@ -562,7 +562,23 @@ async function openSettings() {
     passkeyLabel.style.flex = '1';
     passkeyRow.append(passkeyBox, passkeyLabel);
 
-    body.append(field('Theme', theme), field('Download folder', dirRow), field('Google sign-in', passkeyRow));
+    // Google blocks its sign-in inside an embedded browser ("this browser or app
+    // may not be secure"), so the real login has to happen in an installed
+    // browser and be pulled back with "Sinkron dari browser".
+    const browserRow = el('div', 'inline');
+    const browserBox = document.createElement('input');
+    browserBox.type = 'checkbox';
+    browserBox.checked = s.loginInBrowser !== false;
+    const browserLabel = el('div', 'hint', 'Login Google di browser asli (Brave/Edge/Chrome)');
+    browserLabel.style.flex = '1';
+    browserRow.append(browserBox, browserLabel);
+
+    body.append(
+      field('Theme', theme),
+      field('Download folder', dirRow),
+      field('Google sign-in', passkeyRow),
+      field('Popup login', browserRow)
+    );
 
     // ── bundled / own exits ────────────────────────────────
     const seedBox = el('div', 'seedbox');
@@ -715,6 +731,7 @@ async function openSettings() {
         theme: theme.value,
         downloads: dirLabel.dataset.value || s.downloads || '',
         noPasskey: passkeyBox.checked,
+        loginInBrowser: browserBox.checked,
       });
       hideModal();
     });

@@ -237,11 +237,10 @@ function devtools(wsUrl) {
   });
 }
 
-function launchBrowser(exe, userDataDir) {
+function launchBrowser(exe, userDataDir, { headless = true, startUrl = 'about:blank' } = {}) {
   const args = [
     `--user-data-dir=${userDataDir}`,
     '--remote-debugging-port=0',
-    '--headless=new',
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-extensions',
@@ -251,8 +250,9 @@ function launchBrowser(exe, userDataDir) {
     '--disable-gpu',
     '--mute-audio',
     '--window-size=480,720',
-    'about:blank',
   ];
+  if (headless) args.push('--headless=new');
+  args.push(startUrl);
   const child = spawn(exe, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
   return new Promise((resolve, reject) => {
     let buf = '';
@@ -410,4 +410,14 @@ async function harvest({
   }
 }
 
-module.exports = { detectBrowsers, harvest, toElectronCookie, DEFAULT_DOMAINS, DEFAULT_ORIGINS, BROWSERS };
+module.exports = {
+  detectBrowsers,
+  harvest,
+  toElectronCookie,
+  launchBrowser,
+  devtools,
+  killTree,
+  DEFAULT_DOMAINS,
+  DEFAULT_ORIGINS,
+  BROWSERS,
+};

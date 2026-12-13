@@ -10,6 +10,7 @@ const { CoreHub } = require('./src/subhub');
 const { regionOf, regionList, pickSignupRegion } = require('./src/regions');
 const { writePreload } = require('./src/fingerprint');
 const browsersync = require('./src/browsersync');
+const loginbridge = require('./src/loginbridge');
 const sync = require('./src/sessionimport');
 
 // Keep one data folder for both `npm start` and the installed exe, otherwise
@@ -860,34 +861,273 @@ function passkeyDisabled() {
   }
 }
 
+// Google refuses its own sign-in flow inside an embedded browser - "this browser
+// or app may not be secure" - and that is a provider-side decision, so no patch
+// above it gets a chance to run. The only shape that works is signing in inside a
+// real browser the user already has, then pulling the cookies into the account
+// partition with "Sinkron dari browser". Muse keeps its session in `hatch_sess`,
+// so the browser login transfers cleanly.
+const LOGIN_HOSTS = /^(accounts\.google\.[a-z.]+|accounts\.youtube\.com|appleid\.apple\.com|login\.microsoftonline\.com)$/i;
+
+function loginInBrowser() {
+  try {
+    return store.settings().loginInBrowser !== false;
+  } catch {
+    return true;
+  }
+}
+
+function isLoginUrl(url) {
+  try {
+    return LOGIN_HOSTS.test(new URL(url).hostname);
+  } catch {
+    return false;
+  }
+}
+
+// Prefer an installed browser over the OS default: the default might be a
+// portable or work profile, and the bridge needs a Chromium build it can drive
+// over DevTools.
+function installedBrowser() {
+  try {
+    const found = browsersync.detectBrowsers();
+    return found.length ? found[0] : null;
+  } catch {
+    return null;
+  }
+}
+
+function accountIdOfSession(ses) {
+  try {
+    for (const acc of store.list()) {
+      if (session.fromPartition(partitionOf(acc.id)) === ses) return acc.id;
+    }
+  } catch {}
+  return null;
+}
+
+const bridges = new Map(); // account id -> bridge handle
+
+// Runs the sign-in in a real browser with this account's cookies already in it,
+// then pulls the jar back. The game is that Google trusts Brave/Chrome and the
+// OAuth callback still lands on the same muse account, because the account's
+// `hatch_sess` went into the bridge profile before the page opened.
+//
+// Resolves with the browser name once the window is up, so the caller can turn
+// the in-app popup into a signpost instead of a blank frame.
+async function startBridgeLogin(sesObj, url) {
+  const found = installedBrowser();
+  if (!found) {
+    shell.openExternal(url).catch(() => {});
+    popupLog('bridge none -> system browser');
+    return 'system browser';
+  }
+  const accId = accountIdOfSession(sesObj);
+  if (accId === null) {
+    shell.openExternal(url).catch(() => {});
+    popupLog('bridge no account -> system browser');
+    return 'system browser';
+  }
+
+  const previous = bridges.get(accId);
+  if (previous) {
+    try {
+      previous.close();
+    } catch {}
+    bridges.delete(accId);
+  }
+
+  let cookies = [];
+  try {
+    const raw = await sesObj.cookies.get({});
+    cookies = raw.filter((c) => {
+      const host = String(c.domain || '').replace(/^\./, '');
+      return browsersync.DEFAULT_DOMAINS.some((d) => host === d || host.endsWith('.' + d));
+    });
+  } catch {}
+
+  const profileDir = path.join(app.getPath('userData'), 'bridge', found.id);
+  const bridge = await loginbridge.open({
+    browserId: found.id,
+    profileDir,
+    url,
+    cookies,
+  });
+  bridges.set(accId, bridge);
+  popupLog(`bridge ${found.name} acc=${accId} injected=${cookies.length} profile=${profileDir}`);
+
+  // The callback rewrites the session rather than adding a cookie with a new
+  // name, so any changed cookie counts as "the user finished".
+  const baseline = new Set(cookies.map((c) => `${c.domain}|${c.name}|${c.value}`));
+  let applied = false;
+  const timer = setInterval(async () => {
+    if (applied) return;
+    if (bridge.isClosed()) {
+      clearInterval(timer);
+      if (bridges.get(accId) === bridge) bridges.delete(accId);
+      popupLog('bridge closed before a session change');
+      return;
+    }
+    let snap;
+    try {
+      snap = await bridge.snapshot();
+    } catch {
+      return;
+    }
+    const fresh = snap.cookies.filter((c) => !baseline.has(`${c.domain}|${c.name}|${c.value}`));
+    if (!fresh.length) return;
+    applied = true;
+    clearInterval(timer);
+    try {
+      const report = await sync.apply(app.getPath('userData'), accId, sesObj, snap);
+      try {
+        await sesObj.cookies.flushStore();
+      } catch {}
+      const acc = store.get(accId);
+      applyFingerprint(accId, regionOf(acc && acc.region)).catch(() => {});
+      popupLog(`bridge pulled acc=${accId} landed=${report && report.set} new=${fresh.length}`);
+      for (const w of BrowserWindow.getAllWindows()) {
+        if (!w.isDestroyed() && w.webContents.session === sesObj) {
+          w.webContents.reload();
+          break;
+        }
+      }
+    } catch (e) {
+      popupLog(`bridge apply failed ${e.message}`);
+    } finally {
+      if (bridges.get(accId) === bridge) bridges.delete(accId);
+    }
+  }, 4000);
+
+  return found.name;
+}
+
+// The Google page is reached by navigating a popup that the provider opened, not
+// by a fresh window.open, so the interception has to sit on navigation too.
+function bridgeFromWindow(win, cc, url) {
+  popupLog(`bridge nav ${String(url).slice(0, 200)}`);
+  startBridgeLogin(cc.session, url)
+    .then((where) => {
+      if (win.isDestroyed()) return;
+      cc.loadURL(loginNoticeHTML(where)).catch(() => {});
+    })
+    .catch((e) => popupLog(`bridge failed ${e.message}`));
+}
+
+// The page wanted a popup and keeps its handle, so the popup has to exist even
+// though the real work moved to the browser. This turns it into a signpost
+// instead of a blank window that looks like a failure.
+function loginNoticeHTML(where) {
+  const html = `<!doctype html><meta charset="utf-8"><title>Login di browser</title>
+<style>
+  :root { color-scheme: dark }
+  body { margin:0; height:100vh; display:flex; flex-direction:column; justify-content:center;
+         gap:14px; padding:28px; box-sizing:border-box; font:14px/1.55 system-ui, sans-serif;
+         background:#12131a; color:#e8e9f0 }
+  h1 { margin:0; font-size:16px; font-weight:600 }
+  p { margin:0; color:#a7aab8 }
+  code { background:#1d1f29; padding:2px 6px; border-radius:6px; color:#cfd2e0 }
+  .dot { width:8px; height:8px; border-radius:50%; background:#7c5cff; display:inline-block; margin-right:8px }
+</style>
+<body>
+  <h1><span class="dot"></span>Login dibuka di ${where.replace(/[<>&]/g, '')}</h1>
+  <p>Selesaikan login di jendela browser yang baru terbuka, lalu kembali ke sini.</p>
+  <p>Jendela ini boleh ditutup. Setelah login, buka akun di launcher &rarr; <code>Sinkron dari browser</code>, pilih browser yang sama.</p>
+</body>`;
+  return 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
+}
+
+
+// Where the bridge browser should land. Handing Google's own sign-in URL over
+// verbatim is fragile: it carries a `dsh` token minted for the popup's session
+// and often answers "invalid request" in another browser. Google's `continue`
+// parameter is where it would have gone after a successful login - the
+// provider's own auth handler - which completes the handshake when the account
+// session is still good and bounces to the provider sign-in page when it is not.
+function bridgeUrl(raw) {
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return raw;
+  }
+  if (!/(^|\.)accounts\.google\./i.test(u.hostname)) return raw;
+  const cont = u.searchParams.get('continue');
+  if (!cont) return raw;
+  try {
+    const target = new URL(cont);
+    if (target.protocol === 'https:') return target.toString();
+  } catch {}
+  return raw;
+}
+
 function popupHandler(wc) {
+  // Hands off to a real browser when a sign-in page is about to load. Some
+  // providers open the popup straight on the IdP, others open a plain window and
+  // navigate it later, and a server redirect can land on the IdP too - so all
+  // three entry points go through handoff().
+  function handoff(targetUrl) {
+    const found = installedBrowser();
+    const where = found ? found.name : 'browser';
+    popupLog(`bridge login ${where} ${String(targetUrl).slice(0, 200)}`);
+    startBridgeLogin(wc.session, bridgeUrl(targetUrl)).catch((e) =>
+      popupLog(`bridge failed ${e.message}`)
+    );
+    return where;
+  }
+
+  let signpost = null; // browser name when the popup being created was handed off
   wc.setWindowOpenHandler(({ url, disposition, frameName }) => {
     const allowed = POPUP_OK.test(url);
     popupLog(`open ${disposition} frame=${frameName || '-'} ${allowed ? 'ALLOW' : 'DENY'} ${String(url).slice(0, 300)}`);
-    if (allowed) {
-      return {
-        action: 'allow',
-        outlivesOpener: false,
-        overrideBrowserWindowOptions: {
-          width: 560,
-          height: 780,
-          minWidth: 420,
-          minHeight: 520,
-          autoHideMenuBar: true,
-          backgroundColor: '#12131a',
-          ...(passkeyDisabled() ? { webPreferences: { preload: path.join(__dirname, 'popup-preload.js') } } : {}),
-        },
-      };
-    }
-    return { action: 'deny' };
+    if (!allowed) return { action: 'deny' };
+    signpost = null;
+    if (loginInBrowser() && isLoginUrl(url)) signpost = handoff(url);
+    return {
+      action: 'allow',
+      outlivesOpener: false,
+      overrideBrowserWindowOptions: {
+        width: signpost ? 420 : 560,
+        height: signpost ? 320 : 780,
+        minWidth: 360,
+        minHeight: 240,
+        autoHideMenuBar: true,
+        backgroundColor: '#12131a',
+        ...(signpost || !passkeyDisabled() ? {} : { webPreferences: { preload: path.join(__dirname, 'popup-preload.js') } }),
+      },
+    };
   });
   wc.on('did-create-window', (child) => {
     child.setMenuBarVisibility(false);
     const cc = child.webContents;
+    const notice = signpost;
+    signpost = null;
+    let moved = !!notice;
     popupLog(`created ${cc.getURL() || '(pending)'}`);
+
+    // The provider keeps the handle and drives the window itself, so an IdP URL
+    // usually arrives as a navigation (or a redirect) rather than window.open.
+    const intercept = (e, u) => {
+      if (!loginInBrowser() || !isLoginUrl(u)) return;
+      e.preventDefault();
+      if (moved) return;
+      moved = true;
+      bridgeFromWindow(child, cc, u);
+    };
     cc.on('did-navigate', (_e, u) => popupLog(`navigate ${String(u).slice(0, 300)}`));
     cc.on('did-fail-load', (_e, code, desc, u) => popupLog(`fail ${code} ${desc} ${String(u).slice(0, 200)}`));
     cc.on('render-process-gone', (_e, d) => popupLog(`child gone ${d.reason}`));
+    cc.on('will-navigate', intercept);
+    cc.on('will-redirect', intercept);
+
+    if (notice) {
+      // The page navigates the fresh window itself, so wait for the create to
+      // settle and replace that load with the signpost.
+      setImmediate(() => {
+        if (child.isDestroyed()) return;
+        cc.loadURL(loginNoticeHTML(notice)).catch(() => {});
+      });
+    }
     child.on('closed', () => popupLog('closed'));
     popupHandler(cc);
   });
@@ -969,6 +1209,11 @@ app.on('before-quit', () => {
   if (keeperTimer) clearInterval(keeperTimer);
   keeperTimer = null;
   for (const id of [...locals.keys()]) closeLocal(id);
+  // Sign-in bridges are separate browser processes; none should outlive the app.
+  for (const bridge of [...bridges.values()]) {
+    try { bridge.close(); } catch {}
+  }
+  bridges.clear();
   // Every country core is a separate process; none of them should outlive the app.
   if (core) {
     try { core.stopAll(); } catch {}

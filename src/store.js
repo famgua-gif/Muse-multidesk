@@ -2,7 +2,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { maskProxy } = require('./proxy');
 
-const EMPTY = () => ({ accounts: [], settings: { theme: 'system', downloads: '', noPasskey: true } });
+const EMPTY = () => ({ accounts: [], settings: { theme: 'system', downloads: '', noPasskey: true, loginInBrowser: true } });
 
 // safeStorage is injected so this module can be tested outside Electron.
 function createStore(file, safeStorage) {
