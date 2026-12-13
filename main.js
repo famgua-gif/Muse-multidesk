@@ -141,10 +141,15 @@ async function applyProxy(id) {
     creds.delete(partitionOf(id));
     if (!p.rules) {
       await ses.setProxy({ mode: 'system' });
+      // Sockets opened through the previous proxy stay in the pool and survive
+      // setProxy. Reusing one after its upstream is gone fails midway through the
+      // handshake, which surfaces as a bogus certificate error. Drop them.
+      ses.closeAllConnections();
       return { rules: '', masked: '', region };
     }
     if (p.username || p.password) creds.set(partitionOf(id), { username: p.username, password: p.password });
     await ses.setProxy({ proxyRules: p.rules, proxyBypassRules: '<local>' });
+    ses.closeAllConnections();
     return { rules: p.rules, masked: maskProxy(raw), region };
   }
 
@@ -190,6 +195,9 @@ async function applyProxy(id) {
     proxyRules: `socks5://127.0.0.1:${rec.proxy.port}`,
     proxyBypassRules: '<-loopback>',
   });
+  // Same reason as above: the exit changed, so every socket bound to the old one
+  // has to die. This is why switching region used to need a reload.
+  ses.closeAllConnections();
   return {
     rules: `socks5://127.0.0.1:${rec.proxy.port}`,
     masked: coreHit ? `${region.label} via core ${coreHit.ip}` : `${region.label} via pool`,
