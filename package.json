@@ -8,6 +8,9 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test",
+    "selftest": "node src/localproxy.selftest.js && node src/regions.selftest.js",
+    "harvest": "node tools/harvest.js",
+    "seeds": "node tools/verify-seeds.js",
     "pack": "electron-builder --dir",
     "dist": "electron-builder --win"
   },
@@ -26,9 +29,16 @@
     "files": [
       "main.js",
       "preload.js",
+      "proxies.seed.txt",
       "src/**/*",
       "renderer/**/*",
-      "package.json"
+      "package.json",
+      "tools/singbox/sing-box.exe",
+      "tools/singbox/libcronet.dll",
+      "tools/singbox/LICENSE"
+    ],
+    "asarUnpack": [
+      "tools/singbox/**"
     ],
     "win": {
       "icon": "build/icon.png",

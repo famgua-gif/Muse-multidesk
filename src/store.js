@@ -46,6 +46,8 @@ function createStore(file, safeStorage) {
     avatar: acc.avatar || { type: 'text', value: (acc.name || '?').slice(0, 2) },
     proxy: maskProxy(rawProxy(acc)),
     hasProxy: !!rawProxy(acc),
+    region: acc.region || 'direct',
+    strict: acc.strict !== false,
   });
 
   const find = (id) => state.accounts.find((a) => a.id === Number(id));
@@ -60,10 +62,11 @@ function createStore(file, safeStorage) {
       const acc = find(id);
       return acc ? rawProxy(acc) : '';
     },
-    add(name) {
+    add(name, opts = {}) {
       const clean = String(name || 'Account').trim() || 'Account';
       const id = state.accounts.reduce((m, a) => Math.max(m, a.id), 0) + 1;
-      const acc = { id, name: clean, tag: '', avatar: { type: 'text', value: clean.slice(0, 2) }, proxy: '', proxyEnc: '' };
+      const region = typeof opts.region === 'string' && opts.region ? opts.region.toLowerCase().slice(0, 8) : 'direct';
+      const acc = { id, name: clean, tag: '', avatar: { type: 'text', value: clean.slice(0, 2) }, proxy: '', proxyEnc: '', region, strict: true };
       state.accounts.push(acc);
       persist();
       return view(acc);
@@ -76,6 +79,8 @@ function createStore(file, safeStorage) {
       if (patch.avatar && typeof patch.avatar.value === 'string') {
         acc.avatar = { type: patch.avatar.type === 'image' ? 'image' : 'text', value: patch.avatar.value };
       }
+      if (typeof patch.region === 'string') acc.region = patch.region.toLowerCase().slice(0, 8) || 'direct';
+      if (typeof patch.strict === 'boolean') acc.strict = patch.strict;
       if (typeof patch.proxy === 'string') {
         const p = patch.proxy.trim();
         // Credentials at rest go through DPAPI-backed safeStorage.

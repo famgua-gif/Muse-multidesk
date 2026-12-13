@@ -1,0 +1,36 @@
+# Muse Launcher - bundled exit seeds
+#
+# Format:  <CC> <host:port> [socks5|socks4|http]
+# Lines starting with # are ignored. These are checked BEFORE anything scraped,
+# and they stay in the pool for as long as they keep answering.
+#
+# Verified live on 2026-12-13. Free exits rot within hours; the app re-tests
+# every line on each refresh, and `npm run harvest -- DE` re-fills a country.
+#
+# Your own file (survives app updates, put paid proxies here):
+#   %APPDATA%\muse-launcher-desktop\proxies.txt
+
+# --- DE (2) ---
+DE 91.107.179.68:10809 socks5
+DE 161.35.70.249:1080 socks5
+
+# --- NL (3) ---
+NL 5.255.117.127:1080 socks5
+NL 5.255.109.35:1080 socks5
+NL 179.253.72.49:1080 http
+
+# --- GB (1) ---
+GB 134.209.29.120:1080 socks5
+
+# --- FR (1) ---
+FR 62.210.91.185:1080 socks5
+
+# --- CA (1) ---
+CA 159.203.61.169:1080 socks5
+
+# --- US (5) ---
+US 198.199.86.11:1080 socks5
+US 209.97.150.167:1080 socks5
+US 20.98.234.24:8080 http
+US 34.43.46.91:443 http
+US 165.154.162.73:8888 http

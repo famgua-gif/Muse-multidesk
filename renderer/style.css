@@ -236,3 +236,40 @@ button:disabled { opacity: 0.5; cursor: default; }
 
 .avatarbox { display: flex; gap: 10px; align-items: center; }
 .avatarbox .avatar { width: 46px; height: 46px; min-width: 46px; border-radius: 12px; font-size: 15px; }
+
+.meta small.region-badge { color: var(--ok); letter-spacing: 0.4px; }
+/* Row-level warning: this country has nothing behind it right now. */
+.meta small em.noexit {
+  font-style: normal;
+  color: var(--danger);
+  border: 1px solid currentColor;
+  border-radius: 4px;
+  padding: 0 4px;
+  margin-left: 4px;
+  font-size: 9px;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+}
+.result .ok, .result div.ok { color: var(--ok); }
+.result .bad, .result div.bad { color: var(--danger); }
+.result div { font-size: 12px; line-height: 1.6; }
+
+.seedbox {
+  max-height: 210px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 6px 8px;
+  background: var(--panel-2);
+}
+.seedrow {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding: 4px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+.seedrow:last-child { border-bottom: none; }
+.seedrow button { padding: 3px 8px; font-size: 11px; }
+.seedname { flex: 1; color: var(--text); }

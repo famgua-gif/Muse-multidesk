@@ -2,7 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('api', {
   list: () => ipcRenderer.invoke('accounts:list'),
-  add: (name) => ipcRenderer.invoke('accounts:add', name),
+  add: (name, region) => ipcRenderer.invoke('accounts:add', name, region),
   update: (id, patch) => ipcRenderer.invoke('accounts:update', id, patch),
   rawProxy: (id) => ipcRenderer.invoke('accounts:rawProxy', id),
   remove: (id) => ipcRenderer.invoke('accounts:remove', id),
@@ -16,4 +16,28 @@ contextBridge.exposeInMainWorld('api', {
   pickDownloadDir: () => ipcRenderer.invoke('dialog:downloadDir'),
   shortcut: (id) => ipcRenderer.invoke('app:shortcut', id),
   boot: () => ipcRenderer.invoke('app:boot'),
+
+  regions: () => ipcRenderer.invoke('region:list'),
+  poolStatus: () => ipcRenderer.invoke('pool:status'),
+  poolRefresh: (cc) => ipcRenderer.invoke('pool:refresh', cc),
+  diag: (id) => ipcRenderer.invoke('region:diag', id),
+  seedInfo: () => ipcRenderer.invoke('proxy:seedInfo'),
+  seedOpen: () => ipcRenderer.invoke('proxy:seedOpen'),
+  seedReload: () => ipcRenderer.invoke('proxy:seedReload'),
+
+  coreStatus: () => ipcRenderer.invoke('proxy:coreStatus'),
+  coreReload: () => ipcRenderer.invoke('proxy:coreReload'),
+  coreVerify: (cc) => ipcRenderer.invoke('proxy:coreVerify', cc),
+  coreStop: (cc) => ipcRenderer.invoke('proxy:coreStop', cc),
+  snapshot: (id) => ipcRenderer.invoke('state:snapshot', id),
+  copy: (text) => ipcRenderer.invoke('clipboard:write', text),
+  onPoolProgress: (fn) => {
+    const handler = (_e, payload) => {
+      try {
+        fn(payload);
+      } catch {}
+    };
+    ipcRenderer.on('pool:progress', handler);
+    return () => ipcRenderer.removeListener('pool:progress', handler);
+  },
 });

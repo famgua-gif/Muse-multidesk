@@ -6,6 +6,7 @@ const state = {
   query: '',
   view: null,
   fullscreen: false,
+  exits: null,     // { CC: { live, configs } } or null before the first read
 };
 
 function avatarNode(acc, cls = 'avatar') {
@@ -26,6 +27,22 @@ function avatarNode(acc, cls = 'avatar') {
 async function refresh() {
   state.accounts = await window.api.list();
   renderList();
+  loadExits();
+}
+
+// Countries with something behind them: a verified pool exit or configs the
+// subscription core holds. Used only for the "no exit" badge, so a stale map is
+// harmless — the real refusal happens on open.
+async function loadExits() {
+  try {
+    const info = await window.api.seedInfo();
+    const map = {};
+    for (const r of info.rows || []) map[r.cc] = { live: r.live || 0, configs: r.configs || 0 };
+    state.exits = map;
+    renderList();
+  } catch {
+    state.exits = null;
+  }
 }
 
 function visibleAccounts() {
@@ -58,7 +75,18 @@ function renderList() {
     const name = document.createElement('b');
     name.textContent = acc.name;
     const sub = document.createElement('small');
-    sub.textContent = acc.tag || (acc.hasProxy ? acc.proxy.split('@').pop() : 'direct');
+    const reg = acc.region && acc.region !== 'direct' ? acc.region.toUpperCase() : '';
+    sub.textContent = acc.tag || (reg ? `${reg} exit` : acc.hasProxy ? acc.proxy.split('@').pop() : 'tanpa proxy');
+    if (reg) sub.classList.add('region-badge');
+    // A country with no live exit and no core configs will refuse on open. Say so
+    // here instead of letting the click fail for no visible reason.
+    const ex = reg && state.exits ? state.exits[reg] : null;
+    if (reg && ex && !ex.live && !ex.configs) {
+      const tag = document.createElement('em');
+      tag.className = 'noexit';
+      tag.textContent = 'no exit';
+      sub.append(' ', tag);
+    }
     meta.append(name, sub);
     row.appendChild(meta);
 
@@ -91,7 +119,11 @@ async function openAccount(id) {
   state.active = id;
   renderList();
   $('title').textContent = acc.name;
-  showStatus(res.proxy ? `proxy: ${res.proxy}` : 'proxy: system');
+  if (res.region && res.region !== 'direct') {
+    showStatus(`${res.region.toUpperCase()} exit · proxy: ${res.proxy}${res.blocked ? ` · ${res.blocked} refused` : ''}`);
+  } else {
+    showStatus(res.proxy ? `proxy: ${res.proxy}` : 'proxy: system');
+  }
 
   const host = $('view');
   host.textContent = '';
@@ -114,7 +146,11 @@ function showModal(title, build) {
   body.textContent = '';
   // Unhide first: focus() inside build() is a no-op on a display:none subtree.
   $('modal').classList.remove('hidden');
-  build(body);
+  Promise.resolve()
+    .then(() => build(body))
+    .catch((e) => {
+      body.appendChild(el('p', 'result bad', String(e && e.message ? e.message : e)));
+    });
 }
 
 function hideModal() {
@@ -152,7 +188,7 @@ async function openConfig(id) {
   const raw = await window.api.rawProxy(id);
   let avatar = { ...(acc.avatar || { type: 'text', value: acc.name.slice(0, 2) }) };
 
-  showModal(`Account · ${acc.name}`, (body) => {
+  showModal(`Account · ${acc.name}`, async (body) => {
     // avatar
     const avRow = el('div', 'avatarbox');
     const avPreview = avatarNode(acc);
@@ -186,6 +222,121 @@ async function openConfig(id) {
     proxyRow.append(proxyIn, testBtn, scanBtn);
     const result = el('div', 'result');
     body.append(field('Proxy', proxyRow), result);
+
+    // ── region ─────────────────────────────────────────────
+    const regionSel = document.createElement('select');
+    regionSel.className = 'proxy-kind';
+    regionSel.style.cssText = 'width:100%;padding:8px;border-radius:8px;border:1px solid var(--line);background:var(--panel-2);color:var(--text)';
+
+    const poolInfo = el('div', 'hint', 'checking pool…');
+    const refreshBtn = el('button', 'ghost', 'Refresh exits');
+    const diagBtn = el('button', 'ghost', 'Run check');
+    const copyBtn = el('button', 'ghost', 'Copy state');
+    const poolRow = el('div', 'inline');
+    poolRow.append(poolInfo, refreshBtn, diagBtn, copyBtn);
+    poolInfo.style.flex = '1';
+
+    const diagBox = el('div', 'result');
+    body.append(field('Region', regionSel), poolRow, diagBox);
+
+    const regions = await window.api.regions();
+    for (const r of regions) {
+      const o = document.createElement('option');
+      o.value = r.id;
+      o.textContent = r.label;
+      if ((acc.region || 'direct') === r.id) o.selected = true;
+      regionSel.appendChild(o);
+    }
+
+    const currentRegion = () => regions.find((r) => r.id === regionSel.value) || regions[0];
+
+    async function paintPool() {
+      const r = currentRegion();
+      if (!r.cc) {
+        poolInfo.className = 'hint';
+        poolInfo.textContent = 'Direct — no exit pool, traffic uses the system connection.';
+        refreshBtn.disabled = true;
+        return;
+      }
+      refreshBtn.disabled = false;
+      const st = await window.api.poolStatus();
+      const bucket = st[r.cc];
+      // Subscription configs are a second, usually steadier source for the same
+      // country. Show them next to the scraped pool so "0 exits" is not the whole
+      // story when a core can still serve the account.
+      let cfgs = 0;
+      try {
+        const cs = await window.api.coreStatus();
+        cfgs = (cs && cs.perCC && cs.perCC[r.cc]) || 0;
+      } catch {}
+      const cfgBit = cfgs ? ` · ${cfgs} cfg di core` : '';
+      if (!bucket || !bucket.count) {
+        poolInfo.className = cfgs ? 'result' : 'result bad';
+        poolInfo.textContent = cfgs
+          ? `Belum ada exit ${r.cc} terverifikasi · ${cfgs} cfg di core (diverifikasi saat akun dibuka)`
+          : `No verified ${r.cc} exit yet. Click Refresh.`;
+      } else {
+        const mins = Math.round((bucket.ageMs || 0) / 60000);
+        poolInfo.className = bucket.fresh && !bucket.stale ? 'result ok' : 'result';
+        poolInfo.textContent =
+          `${bucket.count} ${r.cc} exit(s) · ${mins} min old` +
+          (bucket.stale ? ' · last refresh found none, keeping these' : '') +
+          (bucket.dropped ? ` · ${bucket.dropped} refused` : '') +
+          cfgBit;
+      }
+    }
+
+    refreshBtn.addEventListener('click', async () => {
+      const r = currentRegion();
+      if (!r.cc) return;
+      refreshBtn.disabled = true;
+      const un = window.api.onPoolProgress((p) => {
+        if (p.phase === 'fetch') poolInfo.textContent = `Fetching ${r.cc} lists…`;
+        if (p.phase === 'fetched') poolInfo.textContent = `${p.candidates} candidates, testing sockets…`;
+        if (p.phase === 'alive') poolInfo.textContent = `${p.alive} alive, verifying exit country…`;
+        if (p.phase === 'verify') poolInfo.textContent = `Verifying ${p.done}/${p.total} · ${p.hits} confirmed`;
+        if (p.phase === 'empty') poolInfo.textContent = `Nothing new confirmed · keeping ${p.kept} previous`;
+      });
+      try {
+        const out = await window.api.poolRefresh(r.cc);
+        if (out.verified) {
+          diagBox.className = 'result ok';
+          diagBox.textContent = `${out.verified} confirmed ${r.cc} exit(s).`;
+        } else if (out.kept) {
+          diagBox.className = 'result';
+          diagBox.textContent = `Nothing new confirmed (${out.candidates} candidates / ${out.alive} alive). Keeping ${out.kept} previous exit(s).`;
+        } else {
+          diagBox.className = 'result bad';
+          diagBox.textContent = `0 confirmed from ${out.candidates} candidates / ${out.alive} alive. Free lists are thin; try again in a few minutes.`;
+        }
+      } finally {
+        un();
+        refreshBtn.disabled = false;
+        paintPool();
+      }
+    });
+
+    diagBtn.addEventListener('click', async () => {
+      diagBox.className = 'result';
+      diagBox.textContent = 'Checking…';
+      const d = await window.api.diag(id);
+      diagBox.textContent = '';
+      diagBox.className = d.ok ? 'result ok' : 'result bad';
+      for (const c of d.checks || []) {
+        const line = el('div', c.pass ? 'ok' : 'bad', `${c.pass ? 'PASS' : 'FAIL'}  ${c.name} — ${c.detail}`);
+        diagBox.appendChild(line);
+      }
+    });
+
+    copyBtn.addEventListener('click', async () => {
+      const snap = await window.api.snapshot(id);
+      await window.api.copy(JSON.stringify(snap, null, 2));
+      copyBtn.textContent = 'Copied';
+      setTimeout(() => (copyBtn.textContent = 'Copy state'), 1400);
+    });
+
+    regionSel.addEventListener('change', paintPool);
+    paintPool();
 
     testBtn.addEventListener('click', async () => {
       result.className = 'result';
@@ -254,6 +405,7 @@ async function openConfig(id) {
         tag: tagIn.value,
         avatar,
         proxy: proxyIn.value,
+        region: regionSel.value,
       });
       hideModal();
       await refresh();
@@ -295,6 +447,145 @@ async function openSettings() {
 
     body.append(field('Theme', theme), field('Download folder', dirRow));
 
+    // ── bundled / own exits ────────────────────────────────
+    const seedBox = el('div', 'seedbox');
+    const seedHint = el('div', 'hint', 'loading exits…');
+    const coreHint = el('p', 'hint', 'Config langganan: belum dimuat.');
+    seedBox.append(seedHint, coreHint);
+
+    const seedRow = el('div', 'inline');
+    const openSeed = el('button', 'ghost', 'Buka proxies.txt');
+    const reloadSeed = el('button', 'ghost', 'Reload seed');
+    const reloadCore = el('button', 'ghost', 'Tarik config baru');
+    const refreshAll = el('button', 'ghost', 'Top up semua');
+    seedRow.append(openSeed, reloadSeed, reloadCore, refreshAll);
+
+    function paintCore(info) {
+      const c = info.core;
+      if (!c) {
+        coreHint.className = 'hint';
+        coreHint.textContent = 'Config langganan: core tidak tersedia.';
+        return;
+      }
+      const cfg = c.configs ? `${c.configs} config` : 'belum ada config';
+      const live = c.verified ? `${c.verified} negara terverifikasi` : 'belum ada yang terverifikasi';
+      coreHint.className = c.verified ? 'hint' : 'hint';
+      coreHint.textContent = `Config langganan: ${cfg} di ${c.countries} negara · ${live} · ${c.running} core jalan`;
+    }
+
+    async function paintSeeds() {
+      const info = await window.api.seedInfo();
+      seedHint.className = 'hint';
+      seedHint.textContent = `${info.bundledLines} baris bawaan · ${info.ownLines} baris punyamu · ${info.own}`;
+      paintCore(info);
+      for (const old of [...seedBox.querySelectorAll('.seedrow')]) old.remove();
+      for (const r of info.rows) {
+        const row = el('div', 'seedrow');
+        const name = el('span', 'seedname', `${r.cc} ${r.label}${r.thin ? ' · tipis' : ''}`);
+        // cfg = configs the subscription core holds for this country. Having them
+        // is not the same as a verified exit; only a live trace proves the country.
+        const cfgBit = r.configs ? ` · ${r.configs} cfg` : '';
+        const stat = el(
+          'span',
+          r.live || r.configs ? 'result ok' : 'result bad',
+          `${r.live} exit · ${r.seeds} seed${cfgBit}${r.stale ? ' · stale' : ''}`,
+        );
+        stat.style.padding = '2px 8px';
+        const go = el('button', 'ghost', 'Refresh');
+        go.addEventListener('click', async () => {
+          go.disabled = true;
+          stat.textContent = 'fetching…';
+          stat.className = 'result';
+          try {
+            const out = await window.api.poolRefresh(r.cc);
+            stat.textContent = `${out.verified || 0} baru · ${(out.entries || []).length} total`;
+            stat.className = out.verified || out.kept ? 'result ok' : 'result bad';
+          } finally {
+            go.disabled = false;
+          }
+        });
+        // "N cfg" only means the core holds configs for this country. Whether any of
+        // them actually exits from there is a different question — this button asks it.
+        const test = el('button', 'ghost', 'Uji');
+        test.disabled = !r.configs;
+        test.addEventListener('click', async () => {
+          test.disabled = true;
+          stat.textContent = 'menguji tunnel… (±30 detik)';
+          stat.className = 'result';
+          try {
+            const out = await window.api.coreVerify(r.cc);
+            if (out && out.cc) {
+              stat.textContent = `${out.ip} · ${out.cc} cocok · ${out.ms} ms`;
+              stat.className = 'result ok';
+            } else {
+              stat.textContent = `tidak ada config ${r.cc} yang menjawab`;
+              stat.className = 'result bad';
+              // A failed probe leaves a core burning ~80 MB for nothing. Kill it;
+              // a successful one stays so the account opens without re-verifying.
+              window.api.coreStop(r.cc).catch(() => {});
+            }
+          } catch (e) {
+            stat.textContent = `gagal uji: ${e && e.message ? e.message : e}`;
+            stat.className = 'result bad';
+          } finally {
+            test.disabled = !r.configs;
+          }
+        });
+        row.append(name, stat, test, go);
+        seedBox.appendChild(row);
+      }
+      return info;
+    }
+
+    openSeed.addEventListener('click', async () => {
+      const r = await window.api.seedOpen();
+      if (!r.ok && r.error) alert(r.error);
+      seedHint.textContent = `Diedit? simpan lalu klik Reload seed. ${r.path}`;
+    });
+    reloadSeed.addEventListener('click', async () => {
+      const info = await window.api.seedReload();
+      seedHint.textContent = `Seed dibaca ulang · ${info.bundledLines + info.ownLines} baris`;
+    });
+    reloadCore.addEventListener('click', async () => {
+      reloadCore.disabled = true;
+      coreHint.className = 'hint';
+      coreHint.textContent = 'Menarik config langganan… (bisa 10-20 detik)';
+      try {
+        const out = await window.api.coreReload();
+        if (out && out.error) {
+          coreHint.className = 'result bad';
+          coreHint.textContent = `Gagal tarik config: ${out.error}`;
+          return;
+        }
+        // Re-read the seed rows so the per-country "cfg" counts match the fresh parse.
+        await paintSeeds();
+      } catch (e) {
+        coreHint.className = 'result bad';
+        coreHint.textContent = `Gagal tarik config: ${e && e.message ? e.message : e}`;
+      } finally {
+        reloadCore.disabled = false;
+      }
+    });
+    refreshAll.addEventListener('click', async () => {
+      refreshAll.disabled = true;
+      try {
+        const info = await window.api.seedInfo();
+        for (const r of info.rows) {
+          seedHint.textContent = `Top up ${r.cc}…`;
+          await window.api.poolRefresh(r.cc).catch(() => {});
+        }
+        await paintSeeds();
+      } finally {
+        refreshAll.disabled = false;
+      }
+    });
+
+    body.append(field('Exit proxies', seedBox), seedRow);
+    paintSeeds().catch(() => {
+      seedHint.className = 'result bad';
+      seedHint.textContent = 'gagal baca daftar exit';
+    });
+
     const note = el('p', 'hint');
     note.textContent =
       'Each account keeps its own cookies and storage. Proxy credentials are encrypted with Windows DPAPI.';
@@ -323,10 +614,46 @@ $('search').addEventListener('input', (e) => {
 
 // Electron renderer has no window.prompt(), so the name is asked in the modal.
 $('add').addEventListener('click', () => {
-  showModal('New account', (body) => {
+  showModal('New account', async (body) => {
     const fallback = `Account ${state.accounts.length + 1}`;
     const nameIn = textInput(fallback);
     body.appendChild(field('Name', nameIn));
+
+    // Default is a coin flip, not a fixed country. The picker favours countries
+    // that currently hold a live exit, so a fresh account is not born dead.
+    const regionSel = document.createElement('select');
+    regionSel.className = 'proxy-kind';
+    regionSel.style.cssText =
+      'width:100%;padding:8px;border-radius:8px;border:1px solid var(--line);background:var(--panel-2);color:var(--text)';
+    const autoOpt = document.createElement('option');
+    autoOpt.value = 'auto';
+    autoOpt.textContent = 'Acak / random (recommended)';
+    autoOpt.selected = true;
+    regionSel.appendChild(autoOpt);
+
+    const directOpt = document.createElement('option');
+    directOpt.value = 'direct';
+    directOpt.textContent = 'Tanpa proxy — pakai IP sendiri';
+    regionSel.appendChild(directOpt);
+
+    const regions = (await window.api.regions()).filter((r) => r.signup);
+    for (const r of regions) {
+      const o = document.createElement('option');
+      o.value = r.id;
+      o.textContent = `${r.label}${r.thin ? ' · pool tipis' : ''}`;
+      regionSel.appendChild(o);
+    }
+    body.appendChild(field('Negara', regionSel));
+
+    const hint = el('div', 'hint', 'Negara dipakai untuk exit IP + locale + timezone + Accept-Language sekaligus.');
+    body.appendChild(hint);
+
+    regionSel.addEventListener('change', () => {
+      hint.textContent =
+        regionSel.value === 'direct'
+          ? 'Tanpa proxy: koneksi keluar lewat jaringan aslimu, locale/timezone tetap en-US.'
+          : 'Negara dipakai untuk exit IP + locale + timezone + Accept-Language sekaligus.';
+    });
 
     const actions = el('div', 'actions');
     const cancel = el('button', 'ghost', 'Cancel');
@@ -334,9 +661,16 @@ $('add').addEventListener('click', () => {
 
     const submit = async () => {
       hideModal();
-      const acc = await window.api.add(nameIn.value.trim() || fallback);
+      const acc = await window.api.add(nameIn.value.trim() || fallback, regionSel.value);
       await refresh();
       await openAccount(acc.id);
+      if (acc.picked === 'direct') {
+        showStatus('Tanpa proxy · koneksi pakai jaringan asli');
+      } else if (acc.picked) {
+        showStatus(
+          `${acc.regionLabel || acc.picked.toUpperCase()} dipilih · exit sedang diisi di background`,
+        );
+      }
     };
 
     cancel.addEventListener('click', hideModal);

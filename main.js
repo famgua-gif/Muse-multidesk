@@ -4,6 +4,11 @@ const fs = require('node:fs');
 const netTcp = require('node:net');
 const { createStore } = require('./src/store');
 const { parseProxy, maskProxy } = require('./src/proxy');
+const { createLocalProxy, dial } = require('./src/localproxy');
+const { ProxyPool } = require('./src/proxypool');
+const { CoreHub } = require('./src/subhub');
+const { regionOf, regionList, pickSignupRegion } = require('./src/regions');
+const { writePreload } = require('./src/fingerprint');
 
 // Keep one data folder for both `npm start` and the installed exe, otherwise
 // packaging (productName) would move userData and orphan existing accounts.
@@ -11,11 +16,17 @@ app.setPath('userData', path.join(app.getPath('appData'), 'muse-launcher-desktop
 
 let win = null;
 let store = null;
+let pool = null;
+let core = null;               // subscription-backed exits (one sing-box core per country)
+let coreReady = null;          // resolves when the first subscription parse finishes
 const wired = new Set();      // partitions with download handlers attached
 const creds = new Map();      // partition -> { username, password } for proxy auth
+const locals = new Map();     // account id -> { proxy, ready, stats }
+const APPLIED = new Map();    // partition -> applied signature so we don't reinstall handlers
 
 const partitionOf = (id) => `persist:acc_${Number(id)}`;
 const MUSE = 'https://muse.ai/';
+const preloadsDir = () => path.join(app.getPath('userData'), 'preloads');
 
 function withTimeout(promise, ms, onTimeout) {
   return Promise.race([
@@ -47,19 +58,323 @@ function wireDownloads(id) {
   return ses;
 }
 
+// One local SOCKS5 endpoint per account. It is the single choke point: when the
+// country pool has nothing alive it answers "no route" instead of letting
+// Chromium quietly use the real connection.
+async function ensureLocal(id, cc, useCore) {
+  const key = Number(id);
+  const existing = locals.get(key);
+  if (existing && existing.cc === cc && existing.useCore === !!useCore) return existing;
+
+  if (existing) {
+    try { await existing.proxy.close(); } catch {}
+    locals.delete(key);
+  }
+
+  const rec = { cc, proxy: null, dropped: 0, useCore: !!useCore };
+
+  const resolveUpstream = () => {
+    if (!cc) return { type: 'direct' };
+    // Core exit first: a subscription config that already answered from this
+    // country is far steadier than a scraped free proxy, and it is already
+    // pinned in that country's selector by the time we get here.
+    if (rec.useCore && core) {
+      const c = core.core(cc);
+      if (c && c.running) return c.up;
+      // Core died since applyProxy: fail closed on the account rather than
+      // silently egressing from the real connection.
+      rec.dropped++;
+      return { type: 'none', label: `core ${cc} down` };
+    }
+    const up = pool.pick(cc);
+    if (!up) {
+      rec.dropped++;
+      return { type: 'none', label: `no ${cc} exit` };
+    }
+    return up;
+  };
+
+  rec.proxy = await createLocalProxy({ port: 0, resolveUpstream });
+  locals.set(key, rec);
+  return rec;
+}
+
+function closeLocal(id) {
+  const rec = locals.get(Number(id));
+  if (!rec) return;
+  locals.delete(Number(id));
+  try { rec.proxy.close(); } catch {}
+}
+
+// Language/timezone have to match the exit country, otherwise a German IP with
+// Asia/Jakarta timezone is a louder signal than the IP ever was.
+async function applyFingerprint(id, region) {
+  const ses = wireDownloads(id);
+  const part = partitionOf(id);
+  const sig = `${part}:${region.id}`;
+  if (APPLIED.get(part) === sig) return;
+  APPLIED.set(part, sig);
+
+  try {
+    const file = writePreload(preloadsDir(), part, region);
+    if (file) ses.setPreloads([file]);
+  } catch {}
+
+  // Accept-Language is set on every request, including subresources.
+  ses.webRequest.onBeforeSendHeaders((details, cb) => {
+    const h = details.requestHeaders;
+    h['Accept-Language'] = region.acceptLanguage;
+    cb({ requestHeaders: h });
+  });
+}
+
 async function applyProxy(id) {
   const ses = wireDownloads(id);
-  const raw = store.rawProxy(id);
-  const p = parseProxy(raw);
-  creds.delete(partitionOf(id));
-  if (!p.rules) {
-    await ses.setProxy({ mode: 'system' });
-    return { rules: '', masked: '' };
+  const acc = store.get(id);
+  const region = regionOf(acc?.region);
+  await applyFingerprint(id, region);
+
+  if (!region.cc) {
+    closeLocal(id);
+    const raw = store.rawProxy(id);
+    const p = parseProxy(raw);
+    creds.delete(partitionOf(id));
+    if (!p.rules) {
+      await ses.setProxy({ mode: 'system' });
+      return { rules: '', masked: '', region };
+    }
+    if (p.username || p.password) creds.set(partitionOf(id), { username: p.username, password: p.password });
+    await ses.setProxy({ proxyRules: p.rules, proxyBypassRules: '<local>' });
+    return { rules: p.rules, masked: maskProxy(raw), region };
   }
-  if (p.username || p.password) creds.set(partitionOf(id), { username: p.username, password: p.password });
-  else creds.delete(partitionOf(id));
-  await ses.setProxy({ proxyRules: p.rules, proxyBypassRules: '<local>' });
-  return { rules: p.rules, masked: maskProxy(raw) };
+
+  // Region mode ignores the manual field: the pool owns the exit.
+  //
+  // Subscription core first. A core exit has already answered a real TLS request
+  // from that country (core.verify reads the country back out of Cloudflare through
+  // the tunnel), so it is proven rather than hoped. The scraped free pool is the
+  // fallback, and only when the core has nothing usable for this country.
+  let coreHit = null;
+  if (core) {
+    // Fresh launch: let the first parse land, but keep the click responsive.
+    if (coreReady && !core.ready) {
+      await Promise.race([coreReady, new Promise((r) => setTimeout(r, 4000))]);
+    }
+    if (core.count(region.cc)) {
+      coreHit = await core
+        .verify(region.cc, { tries: 10, timeout: 8000, deadline: Date.now() + 25000 })
+        .catch(() => null);
+    }
+  }
+
+  if (!coreHit) {
+    if (!pool.fresh(region.cc) && !pool.entries(region.cc).length) {
+      await refreshRegion(region.cc).catch(() => {});
+    }
+    // Nothing on either side: refuse in words instead of letting Chromium leave
+    // from the real connection.
+    if (!pool.entries(region.cc).length) {
+      return {
+        rules: '',
+        masked: '',
+        region,
+        blocked: 1,
+        ok: false,
+        error: `Tidak ada exit ${region.cc} yang hidup sekarang. Coba lagi sebentar, atau pakai proxy sendiri di proxies.txt.`,
+      };
+    }
+  }
+
+  const rec = await ensureLocal(id, region.cc, Boolean(coreHit));
+  await ses.setProxy({
+    proxyRules: `socks5://127.0.0.1:${rec.proxy.port}`,
+    proxyBypassRules: '<-loopback>',
+  });
+  return {
+    rules: `socks5://127.0.0.1:${rec.proxy.port}`,
+    masked: coreHit ? `${region.label} via core ${coreHit.ip}` : `${region.label} via pool`,
+    region,
+    blocked: rec.dropped,
+    source: coreHit ? 'core' : 'pool',
+    exitIp: coreHit ? coreHit.ip : null,
+    ok: true,
+  };
+}
+
+// Raw HTTP GET through a given upstream, used for the region self-check. Going
+// through the same dial() the local proxy uses means the answer reflects the
+// real path, not a second parallel request.
+function getViaProxy(up, host, pathname, timeout = 9000) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let sock = null;
+    const done = (v) => {
+      if (settled) return;
+      settled = true;
+      try { sock && sock.destroy(); } catch {}
+      resolve(v);
+    };
+    const timer = setTimeout(() => done(''), timeout);
+    dial(up, host, 80)
+      .then((s) => {
+        sock = s;
+        let body = '';
+        s.setEncoding('latin1');
+        s.on('data', (c) => {
+          body += c;
+          if (body.length > 16384) done(body);
+        });
+        s.on('end', () => { clearTimeout(timer); done(body); });
+        s.on('error', () => { clearTimeout(timer); done(''); });
+        s.write(`GET ${pathname} HTTP/1.1\r\nHost: ${host}\r\nUser-Agent: curl/8\r\nAccept: application/json\r\nConnection: close\r\n\r\n`);
+      })
+      .catch(() => { clearTimeout(timer); done(''); });
+  });
+}
+
+function jsonOf(raw) {
+  const i = String(raw).indexOf('\r\n\r\n');
+  if (i < 0) return null;
+  try {
+    return JSON.parse(String(raw).slice(i + 4).trim());
+  } catch {
+    return null;
+  }
+}
+
+async function runDiag(id) {
+  const acc = store.get(id);
+  if (!acc) return { ok: false, error: 'no account' };
+  const region = regionOf(acc.region);
+  const checks = [];
+  const add = (name, pass, detail) => checks.push({ name, pass: !!pass, detail: String(detail ?? '') });
+
+  add('region', true, region.cc ? `${region.label} (${region.cc})` : 'direct');
+
+  if (!region.cc) {
+    add('exit ip', true, 'system connection');
+    add('timezone', true, `${Intl.DateTimeFormat().resolvedOptions().timeZone} (auto)`);
+    add('locale', true, region.locale);
+    return { ok: true, region: region.id, checks };
+  }
+
+  add('pool', pool.entries(region.cc).length > 0, `${pool.entries(region.cc).length} verified ${region.cc} exit(s)`);
+
+  const up = pool.pick(region.cc);
+  if (!up) {
+    add('exit ip', false, `no live ${region.cc} exit - connections will be refused, not leaked`);
+  } else {
+    const started = Date.now();
+    const raw = await getViaProxy(up, 'ip-api.com', '/json/?fields=status,countryCode,query,city,isp');
+    const j = jsonOf(raw);
+    if (!j || j.status !== 'success') {
+      add('exit ip', false, 'probe failed through ' + up.label);
+    } else {
+      const match = String(j.countryCode || '').toUpperCase() === region.cc;
+      add('exit ip', match, `${j.query} · ${j.countryCode} · ${j.isp || '?'} · ${Date.now() - started}ms`);
+    }
+  }
+
+  add('timezone', true, `${region.timezone} (patched in renderer)`);
+  add('locale', true, `${region.locale} · ${region.acceptLanguage}`);
+  add('webrtc', true, 'force-webrtc-ip-handling-policy=disable_non_proxied_udp');
+
+  return { ok: checks.every((c) => c.pass), region: region.id, checks };
+}
+
+// Region refresh runs from three places (activate, manual button, keeper).
+// One flight per country, everything else waits on the same promise.
+const inflight = new Map();
+function refreshRegion(cc, onProgress) {
+  const country = String(cc).toUpperCase();
+  if (inflight.has(country)) return inflight.get(country);
+  const p = pool
+    .refresh(country, { onProgress })
+    .catch((e) => ({ country, error: e.message, verified: 0, entries: [] }))
+    .finally(() => inflight.delete(country));
+  inflight.set(country, p);
+  return p;
+}
+
+function regionsInUse() {
+  const set = new Set();
+  for (const acc of store.list()) {
+    if (acc.region && acc.region !== 'direct') set.add(acc.region.toUpperCase());
+  }
+  return [...set];
+}
+
+// New accounts get a random country, weighted by what actually has a live exit.
+function pickRegion() {
+  const used = new Map();
+  for (const acc of store.list()) {
+    if (!acc.region || acc.region === 'direct') continue;
+    used.set(acc.region.toLowerCase(), (used.get(acc.region.toLowerCase()) || 0) + 1);
+  }
+  return pickSignupRegion({
+    entries: (cc) => pool.entries(cc).length,
+    fresh: (cc) => pool.fresh(cc),
+    // A country backed by subscription configs can still serve an account even
+    // when the free pool has nothing scraped for it.
+    seeded: (cc) => pool.seedsFor(cc).length + (core ? core.count(cc) : 0),
+    used: (id) => used.get(String(id).toLowerCase()) || 0,
+  });
+}
+
+// Free exits rot fast, so top up whatever the accounts actually use while the
+// app sits idle. Sequential and spaced out, because ip-api's free tier bites.
+let keeperTimer = null;
+async function poolKeeper() {
+  const targets = regionsInUse().filter((cc) => !pool.fresh(cc));
+  for (const cc of targets) {
+    if (!regionsInUse().includes(cc)) continue;
+    await refreshRegion(cc);
+    await new Promise((r) => setTimeout(r, 4000));
+  }
+}
+
+function startPoolKeeper() {
+  if (keeperTimer) return;
+  keeperTimer = setInterval(() => {
+    poolKeeper().catch(() => {});
+  }, 4 * 60 * 1000);
+  setTimeout(() => poolKeeper().catch(() => {}), 15000);
+}
+
+function stateSnapshot(id) {
+  const status = pool.status();
+  const proxies = {};
+  for (const [accId, rec] of locals) {
+    const s = rec.proxy.stats();
+    proxies[accId] = {
+      cc: rec.cc,
+      port: rec.proxy.port,
+      dropped: rec.dropped,
+      conns: s.conns,
+      ok: s.ok,
+      failed: s.failed,
+      blocked: s.blocked,
+      bytesUp: s.up,
+      bytesDown: s.down,
+    };
+  }
+  const accounts = store.list().map((a) => ({
+    id: a.id,
+    name: a.name,
+    region: a.region,
+    proxyField: a.hasProxy,
+  }));
+  return {
+    at: new Date().toISOString(),
+    app: app.getVersion(),
+    selected: Number(id) || null,
+    accounts,
+    pool: status,
+    locals: proxies,
+    inflight: [...inflight.keys()],
+    webrtc: 'force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  };
 }
 
 function httpJson(ses, url, timeoutMs) {
@@ -153,6 +468,12 @@ function createWindow() {
     },
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  if (process.env.MUSE_DEBUG_RENDER) {
+    win.webContents.on('console-message', (_e, level, message, line, source) => {
+      console.log(`[renderer:${level}] ${source}:${line} ${message}`);
+    });
+    win.webContents.on('preload-error', (_e, p, err) => console.log('[preload-error]', p, err.message));
+  }
   win.on('closed', () => (win = null));
 }
 
@@ -171,22 +492,121 @@ function desktopShortcut(id) {
   return { ok };
 }
 
+// Bundled seeds + the user's own file, reported per country so Settings can show
+// which of the signup countries actually has an exit to hand out right now.
+function seedInfo() {
+  const own = path.join(app.getPath('userData'), 'proxies.txt');
+  const bundled = path.join(__dirname, 'proxies.seed.txt');
+  const countLines = (file) => {
+    try {
+      return fs
+        .readFileSync(file, 'utf8')
+        .split(/[\r\n]+/)
+        .filter((l) => l.trim() && !l.trim().startsWith('#')).length;
+    } catch {
+      return 0;
+    }
+  };
+  const seeds = pool.seedSummary();
+  const status = pool.status();
+  const coreStatus = core ? core.status() : null;
+  const corePer = coreStatus ? coreStatus.perCC : {};
+  const rows = regionList()
+    .filter((r) => r.signup)
+    .map((r) => {
+      const b = status[r.cc] || null;
+      return {
+        cc: r.cc,
+        label: r.label,
+        thin: !!r.thin,
+        seeds: seeds[r.cc] || 0,
+        live: b ? b.count : 0,
+        fresh: !!(b && b.fresh),
+        stale: !!(b && b.stale),
+        // Configs the subscription core holds for this country. Present here does
+        // not mean verified yet; only a live trace promotes one to an exit.
+        configs: corePer[r.cc] || 0,
+      };
+    });
+  return {
+    own,
+    bundled,
+    ownLines: countLines(own),
+    bundledLines: countLines(bundled),
+    rows,
+    core: coreStatus
+      ? {
+        ready: coreStatus.ready,
+        countries: coreStatus.countries,
+        configs: coreStatus.configs,
+        running: coreStatus.cores.filter((c) => c.running).length,
+        verified: coreStatus.cores.filter((c) => c.verified).length,
+      }
+      : null,
+  };
+}
+
+function ensureOwnSeedFile() {
+  const own = path.join(app.getPath('userData'), 'proxies.txt');
+  if (fs.existsSync(own)) return own;
+  fs.mkdirSync(path.dirname(own), { recursive: true });
+  fs.writeFileSync(
+    own,
+    [
+      '# Muse Launcher - your own exits',
+      '#',
+      '# One per line:  <CC> <host:port> [socks5|socks4|http]',
+      '# Example:',
+      '#   DE 203.0.113.10:1080 socks5',
+      '#   US 198.51.100.7:8080 http',
+      '#',
+      '# These are tried before anything scraped, and they survive app updates.',
+      '# Paid proxies belong here: free ones rot, a paid one keeps a country alive.',
+      '',
+    ].join('\n'),
+  );
+  return own;
+}
+
 function registerIpc() {
   ipcMain.handle('accounts:list', () => store.list());
-  ipcMain.handle('accounts:add', (_e, name) => store.add(name));
+  ipcMain.handle('accounts:add', async (_e, name, region) => {
+    const want = String(region || '').toLowerCase();
+    const chosen = !want || want === 'auto' ? pickRegion() : regionOf(want);
+    const acc = store.add(name, { region: chosen.id });
+    // A brand new country has no verified exit yet; fill it in the background so
+    // the first open is not a hard refusal.
+    if (chosen.cc) refreshRegion(chosen.cc).catch(() => {});
+    return { ...acc, regionLabel: chosen.label, picked: chosen.id };
+  });
   ipcMain.handle('accounts:update', (_e, id, patch) => store.update(id, patch));
   ipcMain.handle('accounts:rawProxy', (_e, id) => store.rawProxy(id));
   ipcMain.handle('accounts:remove', async (_e, id) => {
     const ses = session.fromPartition(partitionOf(id));
     try { await ses.clearStorageData(); } catch {}
     creds.delete(partitionOf(id));
+    APPLIED.delete(partitionOf(id));
+    closeLocal(id);
     return store.remove(id);
   });
   ipcMain.handle('accounts:activate', async (_e, id) => {
     const acc = store.get(id);
     if (!acc) return { ok: false, error: 'no account' };
     const proxy = await applyProxy(id);
-    return { ok: true, partition: partitionOf(id), url: MUSE, proxy: proxy.masked || 'system', name: acc.name };
+    // applyProxy already refused in words when neither the core nor the pool had
+    // anything for this country, so trust it instead of asking the pool again.
+    if (proxy.ok === false) return { ok: false, error: proxy.error };
+    return {
+      ok: true,
+      partition: partitionOf(id),
+      url: MUSE,
+      proxy: proxy.masked || 'system',
+      region: proxy.region ? proxy.region.id : 'direct',
+      source: proxy.source || 'manual',
+      exitIp: proxy.exitIp || null,
+      blocked: proxy.blocked || 0,
+      name: acc.name,
+    };
   });
 
   ipcMain.handle('proxy:test', (_e, raw) => testProxy(raw));
@@ -197,6 +617,75 @@ function registerIpc() {
       if (r) out.push(r);
     }
     return out;
+  });
+
+  // Subscription core surface. Nothing here is on the startup path; the renderer
+  // asks for it when it wants to show what the core is doing.
+  ipcMain.handle('proxy:coreStatus', () => (core ? core.status() : null));
+  ipcMain.handle('proxy:coreReload', async () => {
+    if (!core) return null;
+    try {
+      await core.load(true);
+    } catch (e) {
+      return { error: e.message, ...core.status() };
+    }
+    return core.status();
+  });
+  ipcMain.handle('proxy:coreVerify', async (_e, cc) => {
+    if (!core) return null;
+    return core.verify(String(cc || '').toUpperCase(), {
+      tries: 10,
+      timeout: 8000,
+      deadline: Date.now() + 25000,
+    }).catch(() => null);
+  });
+  ipcMain.handle('proxy:coreStop', (_e, cc) => {
+    if (!core) return null;
+    if (cc) core.stop(cc);
+    else core.stopAll();
+    return core.status();
+  });
+
+  ipcMain.handle('region:list', () => regionList());
+
+  ipcMain.handle('pool:status', () => {
+    const status = pool.status();
+    const accounts = store.list();
+    for (const acc of accounts) {
+      if (!acc.region || acc.region === 'direct') continue;
+      const rec = locals.get(Number(acc.id));
+      status[acc.region] = status[acc.region] || { count: 0, fresh: false, ageMs: 0 };
+      status[acc.region].active = !!rec;
+      if (rec) status[acc.region].dropped = rec.dropped;
+    }
+    return status;
+  });
+
+  ipcMain.handle('pool:refresh', async (e, cc) => {
+    const send = (p) => {
+      try { e.sender.send('pool:progress', p); } catch {}
+    };
+    return refreshRegion(cc, send);
+  });
+
+  ipcMain.handle('region:diag', (_e, id) => runDiag(id));
+
+  ipcMain.handle('proxy:seedInfo', () => seedInfo());
+  ipcMain.handle('proxy:seedOpen', async () => {
+    const own = ensureOwnSeedFile();
+    const err = await shell.openPath(own);
+    return { ok: !err, path: own, error: err || '' };
+  });
+  ipcMain.handle('proxy:seedReload', () => {
+    pool.loadSeeds();
+    return seedInfo();
+  });
+
+  ipcMain.handle('state:snapshot', (_e, id) => stateSnapshot(id));
+
+  ipcMain.handle('clipboard:write', (_e, text) => {
+    require('electron').clipboard.writeText(String(text || ''));
+    return true;
   });
 
   ipcMain.handle('app:boot', () => {
@@ -263,15 +752,82 @@ app.on('web-contents-created', (_e, wc) => {
   }
 });
 
+// A dead upstream socket must never surface as a crash dialog. Chromium already
+// shows its own load error for the page; the app should keep running and let the
+// pool refill. Anything else is a bug worth seeing, so it still logs loudly.
+process.on('uncaughtException', (err) => {
+  const msg = String(err && err.message ? err.message : err);
+  const socketNoise = /ECONNRESET|EPIPE|ECONNREFUSED|ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|socket hang up/i.test(msg);
+  if (socketNoise) {
+    try { console.warn('[net]', msg); } catch {}
+    return;
+  }
+  try { console.error('[fatal]', err && err.stack ? err.stack : msg); } catch {}
+  try {
+    if (win && !win.isDestroyed()) {
+      dialog.showMessageBox(win, { type: 'error', title: 'Muse Launcher', message: msg, detail: String(err && err.stack || '') });
+    }
+  } catch {}
+});
+
+// sing-box is spawned, so it cannot live inside app.asar. electron-builder unpacks
+// tools/singbox into app.asar.unpacked, and __dirname still points at app.asar.
+function corePathOf() {
+  const exe = process.platform === 'win32' ? 'sing-box.exe' : 'sing-box';
+  const direct = path.join(__dirname, 'tools', 'singbox', exe);
+  if (fs.existsSync(direct)) return direct;
+  if (__dirname.includes('app.asar')) {
+    const unpacked = path.join(
+      __dirname.replace('app.asar', 'app.asar.unpacked'),
+      'tools',
+      'singbox',
+      exe,
+    );
+    if (fs.existsSync(unpacked)) return unpacked;
+  }
+  return direct;
+}
+
 app.whenReady().then(() => {
   bootstrap();
+  pool = new ProxyPool(path.join(app.getPath('userData'), 'proxypool.json'), {
+    seedFiles: [path.join(__dirname, 'proxies.seed.txt'), path.join(app.getPath('userData'), 'proxies.txt')],
+  });
+  // Subscription exits live in userData so a packaged app can read/write them,
+  // and the bundled binary is resolved relative to the app root.
+  core = new CoreHub({
+    corePath: corePathOf(),
+    dataDir: path.join(app.getPath('userData'), 'core'),
+    cacheFile: path.join(app.getPath('userData'), 'subs.txt'),
+    log: (m) => { if (process.env.MUSE_DEBUG) console.log('[core]', m); },
+  });
+  // Never block startup on a 1 MB download. The first account that needs a core
+  // exit waits on this promise instead, with a ceiling so an offline launch still
+  // reaches the pool.
+  coreReady = core.load().catch((e) => { console.warn('[core] load failed', e.message); });
   const theme = store.settings().theme;
   nativeTheme.themeSource = ['dark', 'light'].includes(theme) ? theme : 'system';
   // Site should see a plain Chrome UA, not Electron.
   app.userAgentFallback = app.userAgentFallback.replace(/\sElectron\/[\d.]+/, '').replace(/\smuse-launcher-desktop\/[\d.]+/i, '');
   registerIpc();
   createWindow();
+  startPoolKeeper();
   app.on('activate', () => { if (!win) createWindow(); });
+});
+
+// WebRTC can hand the real address to the page even when HTTP goes through a
+// proxy. Chromium's own policy switch is the correct lever, not monkeypatching
+// RTCPeerConnection in a preload.
+app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_proxied_udp');
+
+app.on('before-quit', () => {
+  if (keeperTimer) clearInterval(keeperTimer);
+  keeperTimer = null;
+  for (const id of [...locals.keys()]) closeLocal(id);
+  // Every country core is a separate process; none of them should outlive the app.
+  if (core) {
+    try { core.stopAll(); } catch {}
+  }
 });
 
 app.on('window-all-closed', () => {
