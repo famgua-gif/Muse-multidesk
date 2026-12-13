@@ -9,6 +9,8 @@ const { ProxyPool } = require('./src/proxypool');
 const { CoreHub } = require('./src/subhub');
 const { regionOf, regionList, pickSignupRegion } = require('./src/regions');
 const { writePreload } = require('./src/fingerprint');
+const browsersync = require('./src/browsersync');
+const sync = require('./src/sessionimport');
 
 // Keep one data folder for both `npm start` and the installed exe, otherwise
 // packaging (productName) would move userData and orphan existing accounts.
@@ -111,14 +113,18 @@ function closeLocal(id) {
 async function applyFingerprint(id, region) {
   const ses = wireDownloads(id);
   const part = partitionOf(id);
+  // The preload carries the region patch *and* any synced localStorage, so it is
+  // regenerated on every activation instead of being cached under a signature.
+  // writePreload diffs the content itself, so a no-op rewrite costs nothing.
+  try {
+    const snap = sync.load(app.getPath('userData'), id);
+    const file = writePreload(preloadsDir(), part, region, sync.storageOf(snap));
+    if (file) ses.setPreloads([file]);
+  } catch {}
+
   const sig = `${part}:${region.id}`;
   if (APPLIED.get(part) === sig) return;
   APPLIED.set(part, sig);
-
-  try {
-    const file = writePreload(preloadsDir(), part, region);
-    if (file) ses.setPreloads([file]);
-  } catch {}
 
   // Accept-Language is set on every request, including subresources.
   ses.webRequest.onBeforeSendHeaders((details, cb) => {
@@ -678,6 +684,68 @@ function registerIpc() {
 
   ipcMain.handle('region:diag', (_e, id) => runDiag(id));
 
+  // ── browser session sync ──────────────────────────────────────────────────
+  // Read a real browser's session through the DevTools protocol and hand the
+  // cookies to one partition. The user's browser is never modified: the profile
+  // is copied out first (via a shadow snapshot when a running browser holds the
+  // cookie store open), and the copy is thrown away.
+  ipcMain.handle('sync:detect', () => browsersync.detectBrowsers());
+
+  ipcMain.handle('sync:status', (_e, id) => sync.summary(sync.load(app.getPath('userData'), id)));
+
+  ipcMain.handle('sync:harvest', async (e, id, opts = {}) => {
+    const acc = store.get(id);
+    if (!acc) return { ok: false, error: 'Akun tidak ditemukan.' };
+    const send = (p) => {
+      try { e.sender.send('sync:progress', p); } catch {}
+    };
+    try {
+      send({ stage: 'stage', text: 'Menyalin profil browser…' });
+      const snap = await browsersync.harvest({
+        browserId: opts.browserId,
+        profile: opts.profile,
+      });
+      send({ stage: 'import', text: `${snap.cookies.length} cookie terbaca, memasang…` });
+      const ses = wireDownloads(id);
+      const report = await sync.apply(app.getPath('userData'), id, ses, snap);
+      // The partition already had a cookie jar; make the next load use the new one.
+      try { await ses.cookies.flushStore(); } catch {}
+      applyFingerprint(id, regionOf(acc.region)).catch(() => {});
+      send({ stage: 'done', text: 'Selesai.' });
+      return { ...report, reload: true };
+    } catch (err) {
+      const map = {
+        NO_BROWSER: 'Tidak ada browser Chromium terpasang yang punya profil.',
+        NO_PROFILE: 'Browser itu tidak punya profil berisi cookie.',
+        LOCKED: 'Profil browser terkunci dan snapshot volume tidak bisa dibaca. Jalankan launcher sebagai admin, atau tutup browser lalu ulangi.',
+        TIMEOUT: 'Browser tidak menyalakan port debug dalam waktu 25 detik.',
+        EXITED: 'Browser uji keluar sebelum siap.',
+      };
+      return {
+        ok: false,
+        error: map[err.code] || err.message,
+        code: err.code || 'ERR',
+      };
+    }
+  });
+
+  ipcMain.handle('sync:clear', async (_e, id) => {
+    const ses = wireDownloads(id);
+    try {
+      const all = await ses.cookies.get({});
+      for (const c of all) {
+        try {
+          await ses.cookies.remove(`${c.secure ? 'https' : 'http'}://${String(c.domain).replace(/^\./, '')}${c.path || '/'}`, c.name);
+        } catch {}
+      }
+    } catch {}
+    sync.remove(app.getPath('userData'), id);
+    // Drop the seeded localStorage half from the generated preload too.
+    const acc = store.get(id);
+    if (acc) applyFingerprint(id, regionOf(acc.region)).catch(() => {});
+    return { ok: true };
+  });
+
   ipcMain.handle('proxy:seedInfo', () => seedInfo());
   ipcMain.handle('proxy:seedOpen', async () => {
     const own = ensureOwnSeedFile();
@@ -751,30 +819,41 @@ app.on('login', (event, webContents, _details, authInfo, callback) => {
   }
 });
 
-// Muse opens its connection page with window.open and then talks to that window
-// from the opener. Sending it to the system browser severs the conversation, and
-// the site reports the result as a blocked pop-up. Trusted origins therefore get
-// a real child window that inherits this webview's session, so it also inherits
-// the account's exit. Everything else still leaves for the default browser.
-const POPUP_OK = /^https?:\/\/([a-z0-9-]+\.)*(muse\.ai|meta\.ai|facebook\.com)$/i;
+// Muse opens its connection page with window.open and treats a null handle as a
+// blocked pop-up. Handing the URL to the system browser produced exactly that:
+// the page never got a handle, so it showed its own "allow pop-ups" toast even
+// though a browser tab did open. The only shape that works is a real child
+// window owned by the app, and it has to be allowed for any http(s) URL - the
+// connection page for an integration is served from that integration's domain,
+// not from muse.ai, so an allowlist kept denying it.
+const popupLogFile = () => path.join(app.getPath('userData'), 'popuplog.txt');
 
-function isTrustedPopup(url) {
+function popupLog(line) {
   try {
-    return POPUP_OK.test(new URL(url).origin);
-  } catch {
-    return false;
-  }
+    const file = popupLogFile();
+    if (fs.existsSync(file) && fs.statSync(file).size > 128 * 1024) fs.writeFileSync(file, '');
+    fs.appendFileSync(file, `${new Date().toISOString()} ${line}\n`);
+  } catch {}
 }
 
+// Muse does not hand the final URL to window.open. It opens about:blank, keeps
+// the handle, then writes into it or navigates it. Rejecting anything that is not
+// http(s) therefore denies the one call that must succeed, window.open returns
+// null, and the app prints its own "allow pop-ups" toast. Allow the blank/blob
+// cases too; log the verdict so the next failure is readable instead of guessed.
+const POPUP_OK = /^(https?:\/\/|about:blank$|about:srcdoc$|blob:|data:text\/html)/i;
+
 function popupHandler(wc) {
-  wc.setWindowOpenHandler(({ url }) => {
-    if (isTrustedPopup(url)) {
+  wc.setWindowOpenHandler(({ url, disposition, frameName }) => {
+    const allowed = POPUP_OK.test(url);
+    popupLog(`open ${disposition} frame=${frameName || '-'} ${allowed ? 'ALLOW' : 'DENY'} ${String(url).slice(0, 300)}`);
+    if (allowed) {
       return {
         action: 'allow',
         outlivesOpener: false,
         overrideBrowserWindowOptions: {
           width: 560,
-          height: 760,
+          height: 780,
           minWidth: 420,
           minHeight: 520,
           autoHideMenuBar: true,
@@ -782,20 +861,17 @@ function popupHandler(wc) {
         },
       };
     }
-    if (/^https?:/i.test(url)) shell.openExternal(url);
     return { action: 'deny' };
   });
   wc.on('did-create-window', (child) => {
     child.setMenuBarVisibility(false);
-    // A popup that navigates to a link the user clicked should not silently
-    // become a second full site inside a small frame.
-    child.webContents.on('will-navigate', (e, target) => {
-      if (!isTrustedPopup(target)) {
-        e.preventDefault();
-        if (/^https?:/i.test(target)) shell.openExternal(target);
-      }
-    });
-    popupHandler(child.webContents);
+    const cc = child.webContents;
+    popupLog(`created ${cc.getURL() || '(pending)'}`);
+    cc.on('did-navigate', (_e, u) => popupLog(`navigate ${String(u).slice(0, 300)}`));
+    cc.on('did-fail-load', (_e, code, desc, u) => popupLog(`fail ${code} ${desc} ${String(u).slice(0, 200)}`));
+    cc.on('render-process-gone', (_e, d) => popupLog(`child gone ${d.reason}`));
+    child.on('closed', () => popupLog('closed'));
+    popupHandler(cc);
   });
 }
 

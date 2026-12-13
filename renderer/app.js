@@ -139,6 +139,14 @@ async function openAccount(id) {
 }
 
 /* ---------- modal ---------- */
+// A freshly imported cookie jar only takes effect on the next document load, so
+// the open webview for that account has to be re-navigated.
+function reloadAccount(id) {
+  if (state.active !== id || !state.view) return;
+  try {
+    state.view.reloadIgnoringCache();
+  } catch {}
+}
 
 function showModal(title, build) {
   $('modalTitle').textContent = title;
@@ -238,6 +246,103 @@ async function openConfig(id) {
 
     const diagBox = el('div', 'result');
     body.append(field('Region', regionSel), poolRow, diagBox);
+
+    // ── browser session sync ───────────────────────────────
+    // Pulls cookies out of a real browser profile so this account starts already
+    // signed in to Google/muse instead of asking for the password again.
+    const syncInfo = el('div', 'hint', 'memeriksa sesi tersimpan…');
+    const syncPick = document.createElement('select');
+    syncPick.className = 'proxy-kind';
+    syncPick.style.cssText = 'flex:1;padding:8px;border-radius:8px;border:1px solid var(--line);background:var(--panel-2);color:var(--text)';
+    const syncBtn = el('button', 'ghost', 'Sinkron dari browser');
+    const syncClearBtn = el('button', 'ghost', 'Hapus');
+    const syncRow = el('div', 'inline');
+    syncRow.append(syncPick, syncBtn, syncClearBtn);
+    const syncResult = el('div', 'result');
+    body.append(field('Browser session', syncRow), syncInfo, syncResult);
+
+    let browsers = [];
+    let syncBusy = false;
+
+    const paintSync = async () => {
+      const snap = await window.api.syncStatus(id);
+      if (!snap) {
+        syncInfo.textContent = 'Belum ada sesi yang disinkronkan.';
+        return;
+      }
+      const top = snap.domains.slice(0, 6).map((d) => `${d.domain} (${d.count})`).join(', ');
+      const when = snap.harvestedAt ? new Date(snap.harvestedAt).toLocaleString() : '?';
+      syncInfo.textContent = `${snap.cookies} cookie dari ${snap.domains.length} domain · ${snap.browserName || snap.browser}/${snap.profile} · ${when}${top ? ' · ' + top : ''}`;
+    };
+
+    const offProgress = window.api.onSyncProgress((p) => {
+      if (p && p.text) syncResult.textContent = p.text;
+    });
+
+    (async () => {
+      browsers = await window.api.syncDetect();
+      if (!browsers.length) {
+        syncPick.innerHTML = '';
+        const o = document.createElement('option');
+        o.textContent = 'tidak ada browser terdeteksi';
+        syncPick.appendChild(o);
+        syncBtn.disabled = true;
+        syncInfo.textContent = 'Tidak ada browser Chromium terpasang dengan profil cookie.';
+        return;
+      }
+      for (const b of browsers) {
+        for (const p of b.profiles) {
+          const o = document.createElement('option');
+          o.value = `${b.id}|${p.profile}`;
+          o.textContent = `${b.name} · ${p.profile} (${Math.round(p.cookiesBytes / 1024)} KB)`;
+          syncPick.appendChild(o);
+        }
+      }
+      paintSync();
+    })();
+
+    syncBtn.addEventListener('click', async () => {
+      if (syncBusy) return;
+      const [browserId, profile] = String(syncPick.value || '').split('|');
+      if (!browserId) return;
+      syncBusy = true;
+      syncBtn.disabled = true;
+      syncClearBtn.disabled = true;
+      syncResult.textContent = 'menyalin profil…';
+      const t0 = Date.now();
+      try {
+        const r = await window.api.syncHarvest(id, { browserId, profile });
+        if (!r.ok) {
+          syncResult.textContent = `gagal: ${r.error || r.code}`;
+          return;
+        }
+        const took = ((Date.now() - t0) / 1000).toFixed(1);
+        syncResult.textContent = `${r.cookies.set} cookie masuk (${r.cookies.failed} ditolak), ${r.storage.origins.length} origin storage · ${took}s`;
+        await paintSync();
+        if (r.reload) reloadAccount(id);
+      } finally {
+        syncBusy = false;
+        syncBtn.disabled = false;
+        syncClearBtn.disabled = false;
+      }
+    });
+
+    syncClearBtn.addEventListener('click', async () => {
+      syncClearBtn.disabled = true;
+      try {
+        await window.api.syncClear(id);
+        syncResult.textContent = 'sesi tersimpan dihapus.';
+        await paintSync();
+        reloadAccount(id);
+      } finally {
+        syncClearBtn.disabled = false;
+      }
+    });
+
+    const closeWatcher = () => {
+      try { offProgress(); } catch {}
+    };
+    body.addEventListener('remove', closeWatcher);
 
     const regions = await window.api.regions();
     for (const r of regions) {

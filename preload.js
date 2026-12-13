@@ -25,12 +25,25 @@ contextBridge.exposeInMainWorld('api', {
   seedOpen: () => ipcRenderer.invoke('proxy:seedOpen'),
   seedReload: () => ipcRenderer.invoke('proxy:seedReload'),
 
-  coreStatus: () => ipcRenderer.invoke('proxy:coreStatus'),
-  coreReload: () => ipcRenderer.invoke('proxy:coreReload'),
+  coreStatus: () => ipcRenderer.invoke('proxy:coreStatus'),  coreReload: () => ipcRenderer.invoke('proxy:coreReload'),
   coreVerify: (cc) => ipcRenderer.invoke('proxy:coreVerify', cc),
   coreStop: (cc) => ipcRenderer.invoke('proxy:coreStop', cc),
   snapshot: (id) => ipcRenderer.invoke('state:snapshot', id),
   copy: (text) => ipcRenderer.invoke('clipboard:write', text),
+
+  syncDetect: () => ipcRenderer.invoke('sync:detect'),
+  syncStatus: (id) => ipcRenderer.invoke('sync:status', id),
+  syncHarvest: (id, opts) => ipcRenderer.invoke('sync:harvest', id, opts),
+  syncClear: (id) => ipcRenderer.invoke('sync:clear', id),
+  onSyncProgress: (fn) => {
+    const handler = (_e, payload) => {
+      try {
+        fn(payload);
+      } catch {}
+    };
+    ipcRenderer.on('sync:progress', handler);
+    return () => ipcRenderer.removeListener('sync:progress', handler);
+  },
   onPoolProgress: (fn) => {
     const handler = (_e, payload) => {
       try {
