@@ -90,4 +90,8 @@ test/store.test.js    8 assertions, node:test
 
 Data lives in `%APPDATA%/muse-launcher-desktop/accounts.json`. Delete a folder named `Partitions/` next to it to wipe all isolated profiles.
 
+## License
+
+MIT — lihat [LICENSE](LICENSE). Pakai, ubah, jual, fork, bebas. Nggak ada warranty.
+
 Unofficial personal tool, unrelated to muse.ai.
