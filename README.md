@@ -20,7 +20,20 @@ It is a **session isolator plus a proxy client**. If you point an account at a p
 - **Satu klik per akun.** Tiap akun bisa punya shortcut `.lnk` sendiri: dobel klik → langsung masuk akun itu, fullscreen kalau mau.
 - **Tanpa cloud.** Semua data di `%APPDATA%\muse-launcher-desktop`. Nggak ada telemetry, nggak ada akun pihak ketiga, nggak ada server.
 
-## Run
+## Install (pengguna biasa)
+
+Download dari [Releases](../../releases), ada dua bentuk:
+
+| File | Cara pakai |
+|---|---|
+| `Muse-Multidesk-Setup-1.0.1.exe` | Installer. Dobel klik → pilih folder kalau mau → install → shortcut muncul di Desktop + Start Menu. Bisa di-uninstall lewat *Add or remove programs*. |
+| `Muse-Multidesk-Portable-1.0.1.exe` | Portable. Dobel klik langsung jalan, nggak install apa-apa, nggak ada entri registry. Cocok buat flashdisk. |
+
+Nggak perlu Node.js, nggak perlu `npm install` — Electron udah dibundel di dalamnya.
+
+Catatan: file belum ditandatangani (code signing certificate), jadi Windows SmartScreen bisa munculin *"Windows protected your PC"* pada run pertama. Klik **More info → Run anyway**. Itu peringatan "publisher belum dikenal", bukan deteksi virus.
+
+## Run from source (development)
 
 ```powershell
 npm install
@@ -28,6 +41,21 @@ npm start
 ```
 
 `npm test` runs the store/proxy unit tests (no Electron needed).
+
+## Build the exe yourself
+
+```powershell
+npm install
+npm run dist
+```
+
+Output di `dist/`:
+
+- `Muse-Multidesk-Setup-<version>.exe` — NSIS installer, x64
+- `Muse-Multidesk-Portable-<version>.exe` — portable single file
+- `win-unpacked/` — folder mentah, buat debug
+
+Butuh `electron-builder` (sudah ada di `devDependencies`) dan koneksi internet sekali buat narik cache NSIS. Nggak perlu code signing; build jalan tanpa sertifikat, hasilnya cuma kehilangan reputasi publisher.
 
 ## What it does
 
@@ -48,7 +76,6 @@ Nowhere near feature parity with the Android app. Deliberately skipped:
 
 - Merged Sessions / Workgroup (cross-account auto-switch, streamed media continuation) — the Android version itself calls it beta.
 - Auto-approve assistant (L0–L3), cross-account task board, CN/EN i18n, account drag-reorder, in-app GitHub updater, adb-style automation API.
-- Packaged installer. Use `npx electron-builder --win` if you want an exe; not wired up on purpose.
 
 ## Files
 

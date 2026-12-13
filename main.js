@@ -5,6 +5,10 @@ const netTcp = require('node:net');
 const { createStore } = require('./src/store');
 const { parseProxy, maskProxy } = require('./src/proxy');
 
+// Keep one data folder for both `npm start` and the installed exe, otherwise
+// packaging (productName) would move userData and orphan existing accounts.
+app.setPath('userData', path.join(app.getPath('appData'), 'muse-launcher-desktop'));
+
 let win = null;
 let store = null;
 const wired = new Set();      // partitions with download handlers attached

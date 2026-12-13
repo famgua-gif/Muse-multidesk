@@ -1,14 +1,53 @@
 {
   "name": "muse-launcher-desktop",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
-  "description": "Multi-account muse.ai desktop launcher: isolated WebView sessions, per-account proxy, fullscreen",
+  "description": "Multi-account muse.ai desktop launcher: isolated browser session and proxy per account",
+  "author": "famgua-gif",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node --test"
+    "test": "node --test",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder --win"
   },
   "devDependencies": {
-    "electron": "^45.7.0"
+    "electron": "^45.7.0",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.muse.multidesk",
+    "productName": "Muse Multidesk",
+    "copyright": "Unofficial personal tool, unrelated to muse.ai",
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "src/**/*",
+      "renderer/**/*",
+      "package.json"
+    ],
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        { "target": "nsis", "arch": ["x64"] },
+        { "target": "portable", "arch": ["x64"] }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Muse Multidesk",
+      "artifactName": "Muse-Multidesk-Setup-${version}.${ext}"
+    },
+    "portable": {
+      "artifactName": "Muse-Multidesk-Portable-${version}.${ext}"
+    }
   }
 }
