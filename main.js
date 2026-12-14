@@ -11,6 +11,7 @@ const { regionOf, regionList, pickSignupRegion } = require('./src/regions');
 const { writePreload } = require('./src/fingerprint');
 const browsersync = require('./src/browsersync');
 const loginbridge = require('./src/loginbridge');
+const loginurl = require('./src/loginurl');
 const sync = require('./src/sessionimport');
 
 // Keep one data folder for both `npm start` and the installed exe, otherwise
@@ -135,6 +136,12 @@ async function applyFingerprint(id, region) {
   });
 }
 
+// A core exit that answered a real TLS probe a minute ago does not need a second
+// 25-second interrogation every time the account is opened. The local proxy still
+// owns the socket, so a stale hit costs one dropped connection, not a bad exit.
+const CORE_TTL = 5 * 60 * 1000;
+const coreHits = new Map(); // cc -> { ip, at }
+
 async function applyProxy(id) {
   const ses = wireDownloads(id);
   const acc = store.get(id);
@@ -172,16 +179,21 @@ async function applyProxy(id) {
     if (coreReady && !core.ready) {
       await Promise.race([coreReady, new Promise((r) => setTimeout(r, 4000))]);
     }
-    if (core.count(region.cc)) {
+    const cached = coreHits.get(region.cc);
+    if (cached && Date.now() - cached.at < CORE_TTL) {
+      coreHit = { ip: cached.ip };
+    } else if (core.count(region.cc)) {
       coreHit = await core
-        .verify(region.cc, { tries: 10, timeout: 8000, deadline: Date.now() + 25000 })
+        .verify(region.cc, { tries: 6, timeout: 6000, deadline: Date.now() + 12000 })
         .catch(() => null);
+      if (coreHit && coreHit.ip) coreHits.set(region.cc, { ip: coreHit.ip, at: Date.now() });
+      else coreHits.delete(region.cc);
     }
   }
 
   if (!coreHit) {
     if (!pool.fresh(region.cc) && !pool.entries(region.cc).length) {
-      await refreshRegion(region.cc).catch(() => {});
+      await refreshRegionWithin(region.cc, 9000);
     }
     // Nothing on either side: refuse in words instead of letting Chromium leave
     // from the real connection.
@@ -309,6 +321,16 @@ function refreshRegion(cc, onProgress) {
     .finally(() => inflight.delete(country));
   inflight.set(country, p);
   return p;
+}
+
+// Activating an account must not sit on a full country refresh: scraping 80 hosts
+// can take a minute, and the click has to answer sooner than that. The refresh
+// keeps running in the background and the caller retries.
+function refreshRegionWithin(cc, ms) {
+  return Promise.race([
+    refreshRegion(cc).catch(() => null),
+    new Promise((r) => setTimeout(r, ms)),
+  ]);
 }
 
 function regionsInUse() {
@@ -867,7 +889,9 @@ function passkeyDisabled() {
 // real browser the user already has, then pulling the cookies into the account
 // partition with "Sinkron dari browser". Muse keeps its session in `hatch_sess`,
 // so the browser login transfers cleanly.
-const LOGIN_HOSTS = /^(accounts\.google\.[a-z.]+|accounts\.youtube\.com|appleid\.apple\.com|login\.microsoftonline\.com)$/i;
+// Host detection and the "where does the bridge land" rule live in src/loginurl.
+const isLoginUrl = loginurl.isLoginUrl;
+const returnUrl = loginurl.returnUrl;
 
 function loginInBrowser() {
   try {
@@ -877,12 +901,18 @@ function loginInBrowser() {
   }
 }
 
-function isLoginUrl(url) {
-  try {
-    return LOGIN_HOSTS.test(new URL(url).hostname);
-  } catch {
-    return false;
-  }
+// A login is finished when the *provider* rewrote its own session cookie. A new
+// browser profile collects two or three Google cookies by itself the moment the
+// IdP loads, so counting any change ended the wait before the user had typed a
+// single address - and imported a jar with no session in it.
+const SESSION_DOMAINS = browsersync.DEFAULT_DOMAINS.filter(
+  (d) => !/google|youtube|gstatic|googleapis/i.test(d)
+);
+
+function isSessionCookie(c) {
+  const host = String((c && c.domain) || '').replace(/^\./, '').toLowerCase();
+  if (!host) return false;
+  return SESSION_DOMAINS.some((d) => host === d || host.endsWith('.' + d));
 }
 
 // Prefer an installed browser over the OS default: the default might be a
@@ -915,8 +945,9 @@ const bridges = new Map(); // account id -> bridge handle
 //
 // Resolves with the browser name once the window is up, so the caller can turn
 // the in-app popup into a signpost instead of a blank frame.
-async function startBridgeLogin(sesObj, url) {
+async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
   const found = installedBrowser();
+  const url = returnUrl(idpUrl, fromUrl);
   if (!found) {
     shell.openExternal(url).catch(() => {});
     popupLog('bridge none -> system browser');
@@ -946,7 +977,9 @@ async function startBridgeLogin(sesObj, url) {
     });
   } catch {}
 
-  const profileDir = path.join(app.getPath('userData'), 'bridge', found.id);
+  // One profile per account, not one per browser: a shared profile would let the
+  // previous account's session answer for the next one.
+  const profileDir = path.join(app.getPath('userData'), 'bridge', found.id, `acc_${accId}`);
   const bridge = await loginbridge.open({
     browserId: found.id,
     profileDir,
@@ -974,7 +1007,9 @@ async function startBridgeLogin(sesObj, url) {
     } catch {
       return;
     }
-    const fresh = snap.cookies.filter((c) => !baseline.has(`${c.domain}|${c.name}|${c.value}`));
+    const fresh = snap.cookies.filter(
+      (c) => isSessionCookie(c) && !baseline.has(`${c.domain}|${c.name}|${c.value}`)
+    );
     if (!fresh.length) return;
     applied = true;
     clearInterval(timer);
@@ -985,7 +1020,9 @@ async function startBridgeLogin(sesObj, url) {
       } catch {}
       const acc = store.get(accId);
       applyFingerprint(accId, regionOf(acc && acc.region)).catch(() => {});
-      popupLog(`bridge pulled acc=${accId} landed=${report && report.set} new=${fresh.length}`);
+      const landed = report && report.cookies ? report.cookies.set : 0;
+      const failed = report && report.cookies ? report.cookies.failed : 0;
+      popupLog(`bridge pulled acc=${accId} landed=${landed} failed=${failed} new=${fresh.length}`);
       for (const w of BrowserWindow.getAllWindows()) {
         if (!w.isDestroyed() && w.webContents.session === sesObj) {
           w.webContents.reload();
@@ -1005,8 +1042,11 @@ async function startBridgeLogin(sesObj, url) {
 // The Google page is reached by navigating a popup that the provider opened, not
 // by a fresh window.open, so the interception has to sit on navigation too.
 function bridgeFromWindow(win, cc, url) {
-  popupLog(`bridge nav ${String(url).slice(0, 200)}`);
-  startBridgeLogin(cc.session, url)
+  // cc.getURL() is still the page we were on before this navigation, i.e. the
+  // provider's auth handler - the only place that knows where to land.
+  const fromUrl = cc.getURL();
+  popupLog(`bridge nav ${String(url).slice(0, 200)} from ${String(fromUrl).slice(0, 160)}`);
+  startBridgeLogin(cc.session, url, fromUrl)
     .then((where) => {
       if (win.isDestroyed()) return;
       cc.loadURL(loginNoticeHTML(where)).catch(() => {});
@@ -1032,33 +1072,9 @@ function loginNoticeHTML(where) {
 <body>
   <h1><span class="dot"></span>Login dibuka di ${where.replace(/[<>&]/g, '')}</h1>
   <p>Selesaikan login di jendela browser yang baru terbuka, lalu kembali ke sini.</p>
-  <p>Jendela ini boleh ditutup. Setelah login, buka akun di launcher &rarr; <code>Sinkron dari browser</code>, pilih browser yang sama.</p>
+  <p>Sesi diambil otomatis setelah login selesai &mdash; halaman ini akan memuat ulang sendiri. Jendela ini boleh ditutup.</p>
 </body>`;
   return 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
-}
-
-
-// Where the bridge browser should land. Handing Google's own sign-in URL over
-// verbatim is fragile: it carries a `dsh` token minted for the popup's session
-// and often answers "invalid request" in another browser. Google's `continue`
-// parameter is where it would have gone after a successful login - the
-// provider's own auth handler - which completes the handshake when the account
-// session is still good and bounces to the provider sign-in page when it is not.
-function bridgeUrl(raw) {
-  let u;
-  try {
-    u = new URL(raw);
-  } catch {
-    return raw;
-  }
-  if (!/(^|\.)accounts\.google\./i.test(u.hostname)) return raw;
-  const cont = u.searchParams.get('continue');
-  if (!cont) return raw;
-  try {
-    const target = new URL(cont);
-    if (target.protocol === 'https:') return target.toString();
-  } catch {}
-  return raw;
 }
 
 function popupHandler(wc) {
@@ -1069,8 +1085,9 @@ function popupHandler(wc) {
   function handoff(targetUrl) {
     const found = installedBrowser();
     const where = found ? found.name : 'browser';
-    popupLog(`bridge login ${where} ${String(targetUrl).slice(0, 200)}`);
-    startBridgeLogin(wc.session, bridgeUrl(targetUrl)).catch((e) =>
+    const fromUrl = wc.getURL();
+    popupLog(`bridge login ${where} ${String(targetUrl).slice(0, 200)} from ${String(fromUrl).slice(0, 160)}`);
+    startBridgeLogin(wc.session, targetUrl, fromUrl).catch((e) =>
       popupLog(`bridge failed ${e.message}`)
     );
     return where;

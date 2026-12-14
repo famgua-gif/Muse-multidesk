@@ -113,19 +113,43 @@ function showStatus(text, isError) {
 async function openAccount(id) {
   const acc = state.accounts.find((a) => a.id === id);
   if (!acc) return;
-  const res = await window.api.activate(id);
-  if (!res.ok) return showStatus(res.error || 'Failed to open', true);
 
+  // Swap the viewport before resolving the exit. A country that has never been
+  // verified has to be scraped and probed first, which takes seconds, and a click
+  // that shows nothing for that long reads as a dead button.
   state.active = id;
   renderList();
   $('title').textContent = acc.name;
+  const host = $('view');
+  host.textContent = '';
+  state.view = null;
+
+  const cc = String(acc.region || '').toUpperCase();
+  const wait = el('div', 'waiting', cc ? `Menyiapkan exit ${cc}…` : 'Membuka akun…');
+  host.appendChild(wait);
+
+  let res = await window.api.activate(id);
+  // A fresh country often has nothing verified on the first attempt while the
+  // background fill is still running, so retry instead of making it the user's job.
+  for (let i = 0; i < 3 && res && !res.ok; i++) {
+    wait.textContent = `Exit ${cc} belum siap · mencoba lagi (${i + 1}/3)…`;
+    await new Promise((r) => setTimeout(r, 4000));
+    res = await window.api.activate(id);
+  }
+
+  if (state.active !== id) return; // the user moved on while we were waiting
+  if (!res || !res.ok) {
+    host.textContent = '';
+    host.appendChild(el('div', 'waiting bad', res && res.error ? res.error : 'Gagal membuka akun'));
+    return showStatus((res && res.error) || 'Failed to open', true);
+  }
+
   if (res.region && res.region !== 'direct') {
     showStatus(`${res.region.toUpperCase()} exit · proxy: ${res.proxy}${res.blocked ? ` · ${res.blocked} refused` : ''}`);
   } else {
     showStatus(res.proxy ? `proxy: ${res.proxy}` : 'proxy: system');
   }
 
-  const host = $('view');
   host.textContent = '';
   const wv = document.createElement('webview');
   wv.setAttribute('partition', res.partition);

@@ -200,12 +200,14 @@ function devtools(wsUrl) {
     ws.addEventListener('open', () => {
       settled = true;
       resolve({
-        send(method, params = {}) {
+        send(method, params = {}, sessionId) {
           return new Promise((ok, bad) => {
             const id = ++seq;
             pending.set(id, { ok, bad });
+            const msg = { id, method, params };
+            if (sessionId) msg.sessionId = sessionId;
             try {
-              ws.send(JSON.stringify({ id, method, params }));
+              ws.send(JSON.stringify(msg));
             } catch (e) {
               pending.delete(id);
               bad(e);
