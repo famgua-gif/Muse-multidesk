@@ -145,9 +145,14 @@ async function openAccount(id) {
   }
 
   if (res.region && res.region !== 'direct') {
-    showStatus(`${res.region.toUpperCase()} exit · proxy: ${res.proxy}${res.blocked ? ` · ${res.blocked} refused` : ''}`);
+    const via = res.exitIp ? `${res.source === 'core' ? 'core' : 'pool'} ${res.exitIp}` : res.source;
+    showStatus(`${res.region.toUpperCase()} exit · ${via} · proxy: ${res.proxy}${res.blocked ? ` · ${res.blocked} refused` : ''}`);
+  } else if (acc.hasProxy) {
+    showStatus(`proxy: ${res.proxy}`);
   } else {
-    showStatus(res.proxy ? `proxy: ${res.proxy}` : 'proxy: system');
+    // Opening on the system connection while the user expects an exit is the
+    // exact confusion this line exists to kill.
+    showStatus('tanpa proxy — IP asli. Buka Edit → Region untuk pasang exit negara.', true);
   }
 
   host.textContent = '';

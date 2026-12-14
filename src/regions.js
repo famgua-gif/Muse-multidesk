@@ -37,6 +37,10 @@ const REGIONS = {
     acceptLanguage: 'en-CA,en;q=0.9,fr-CA;q=0.8',
     timezone: 'America/Toronto',
     signup: true,
+    // Measured 2026-12: pool holds a handful of CA entries and one of them
+    // answers, but the core has 50 configs and none of them leave from CA. A new
+    // account born here mostly fails to open, so it is de-prioritised.
+    unstable: true,
   },
   au: {
     id: 'au',
@@ -48,6 +52,9 @@ const REGIONS = {
     timezone: 'Australia/Sydney',
     signup: true,
     thin: true,
+    // Same measurement as CA: 4 AU configs, none answered, and the AU pool is
+    // thin. Kept selectable, not recommended.
+    unstable: true,
   },
   gb: {
     id: 'gb',
@@ -183,6 +190,7 @@ function pickSignupRegion(hooks = {}) {
     let w = 1 + live * 3 + (fresh(r.cc) ? 5 : 0) + Math.min(seeds, 4) * 0.5;
     if (!live && !seeds) w *= 0.45;  // nothing known: reachable, not likely
     if (r.thin) w *= 0.35;           // thin pools burn a refresh for one flaky host
+    if (r.unstable) w *= 0.12;       // measured dead right now: last resort only
     w /= 1 + used(r.id) * 1.6;       // spread instead of stacking
     return { region: r, weight: Math.max(w, 0.01) };
   });

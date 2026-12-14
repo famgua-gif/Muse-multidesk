@@ -6,6 +6,7 @@ const { createStore } = require('./src/store');
 const { parseProxy, maskProxy } = require('./src/proxy');
 const { createLocalProxy, dial } = require('./src/localproxy');
 const { ProxyPool } = require('./src/proxypool');
+const { traceExit } = require('./src/probe');
 const { CoreHub } = require('./src/subhub');
 const { regionOf, regionList, pickSignupRegion } = require('./src/regions');
 const { writePreload } = require('./src/fingerprint');
@@ -75,7 +76,7 @@ async function ensureLocal(id, cc, useCore) {
     locals.delete(key);
   }
 
-  const rec = { cc, proxy: null, dropped: 0, useCore: !!useCore };
+  const rec = { cc, proxy: null, dropped: 0, useCore: !!useCore, lastPick: null, failures: [] };
 
   const resolveUpstream = () => {
     if (!cc) return { type: 'direct' };
@@ -95,10 +96,23 @@ async function ensureLocal(id, cc, useCore) {
       rec.dropped++;
       return { type: 'none', label: `no ${cc} exit` };
     }
+    rec.lastPick = up;
     return up;
   };
 
-  rec.proxy = await createLocalProxy({ port: 0, resolveUpstream });
+  rec.proxy = await createLocalProxy({
+    port: 0,
+    resolveUpstream,
+    // A tunnel that fails to dial is rot, not bad luck: drop that exit from the
+    // pool so the next request does not pay for the same dead handshake.
+    onEvent: (ev) => {
+      if (ev && ev.ok === false && !ev.blocked && ev.upstream && ev.upstream.includes('://')) {
+        rec.failures.push(ev.upstream);
+        if (rec.failures.length > 12) rec.failures.shift();
+        if (!rec.useCore) pool.markDead(cc, String(ev.upstream).replace(/^[a-z0-9]+:\/\//, ''));
+      }
+    },
+  });
   locals.set(key, rec);
   return rec;
 }
@@ -209,7 +223,56 @@ async function applyProxy(id) {
     }
   }
 
-  const rec = await ensureLocal(id, region.cc, Boolean(coreHit));
+  // A pool entry that answered a probe ten minutes ago can still be dead now.
+  // Handing Chromium a port before checking it means the account opens "with a
+  // proxy" and then every request is refused - which is exactly what "belum ada
+  // proxy" looks like from the outside. So the tunnel is proven before it is used.
+  let rec = null;
+  let coreIp = null;
+  // A core exit was just proven end to end by core.verify (real TLS from that
+  // country), so the loopback hop does not need a second interrogation. A pool
+  // entry was only proven by a scrape, so it does.
+  const needVerify = !coreHit;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    rec = await ensureLocal(id, region.cc, Boolean(coreHit));
+    if (!needVerify) {
+      coreIp = coreHit.ip;
+      break;
+    }
+    const verdict = await verifyTunnel(rec, region.cc, attempt === 1 ? 7000 : 5000);
+    if (verdict.ok) {
+      coreIp = verdict.ip || null;
+      break;
+    }
+    // Nothing behind this port: tear it down and try the next candidate.
+    if (rec.lastPick) {
+      pool.markDead(region.cc, `${rec.lastPick.host}:${rec.lastPick.port}`);
+    }
+    closeLocal(id);
+    rec = null;
+    if (attempt < 3) await new Promise((r) => setTimeout(r, 400));
+  }
+
+  if (!rec) {
+    // Last chance: pull a fresh batch for this country before giving up.
+    await refreshRegionWithin(region.cc, 9000);
+    rec = await ensureLocal(id, region.cc, false);
+    const verdict = await verifyTunnel(rec, region.cc, 6000);
+    if (!verdict.ok) {
+      closeLocal(id);
+      coreHits.delete(region.cc);
+      return {
+        rules: '',
+        masked: '',
+        region,
+        blocked: 1,
+        ok: false,
+        error: `Exit ${region.cc} tidak ada yang hidup sekarang (${pool.entries(region.cc).length} kandidat tersisa). Ganti negara akun ini, atau taruh proxy sendiri di proxies.txt.`,
+      };
+    }
+    coreIp = verdict.ip || null;
+  }
+
   await ses.setProxy({
     proxyRules: `socks5://127.0.0.1:${rec.proxy.port}`,
     proxyBypassRules: '<-loopback>',
@@ -219,13 +282,26 @@ async function applyProxy(id) {
   ses.closeAllConnections();
   return {
     rules: `socks5://127.0.0.1:${rec.proxy.port}`,
-    masked: coreHit ? `${region.label} via core ${coreHit.ip}` : `${region.label} via pool`,
+    masked: `${region.label} via ${coreHit ? 'core' : 'pool'} ${coreIp || ''}`.trim(),
     region,
     blocked: rec.dropped,
     source: coreHit ? 'core' : 'pool',
-    exitIp: coreHit ? coreHit.ip : null,
+    exitIp: coreIp,
     ok: true,
   };
+}
+
+// Prove the loopback port carries a connection that really leaves from `cc`.
+// Same tlsGetVia + Cloudflare trace the pool uses, so the verdict means the same
+// thing whether the upstream is a core or a scraped proxy.
+async function verifyTunnel(rec, cc, timeout) {
+  if (!rec || !rec.proxy) return { ok: false };
+  const up = { type: 'socks5', host: '127.0.0.1', port: rec.proxy.port, label: `local:${rec.proxy.port}` };
+  const started = Date.now();
+  const r = await traceExit(up, timeout).catch(() => null);
+  const ms = Date.now() - started;
+  if (!r) return { ok: false, ms };
+  return { ok: String(r.cc).toUpperCase() === String(cc).toUpperCase(), ip: r.ip, cc: r.cc, ms };
 }
 
 // Raw HTTP GET through a given upstream, used for the region self-check. Going

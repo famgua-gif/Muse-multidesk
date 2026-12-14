@@ -422,6 +422,21 @@ class ProxyPool {
     };
   }
 
+  // An exit that the tunnel could not carry anything through is not an exit.
+  // Removing it here means the next pick does not serve another dead socket.
+  markDead(cc, hp) {
+    const country = String(cc).toUpperCase();
+    const bucket = this.data.cc[country];
+    if (!bucket || !Array.isArray(bucket.entries)) return 0;
+    const before = bucket.entries.length;
+    bucket.entries = bucket.entries.filter((e) => e && e.hp !== hp);
+    if (bucket.entries.length !== before) {
+      bucket.at = Date.now();
+      this.save();
+    }
+    return bucket.entries.length;
+  }
+
   // A refresh that finds nothing is usually the network or a rate limit, not
   // proof the old exits died. Keep them and mark stale so the UI can say so.
   keep(country, info, progress) {
