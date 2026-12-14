@@ -18,6 +18,7 @@ const createUpdater = ({ send } = {}) => {
 
   const publish = (patch) => {
     state = { ...state, ...patch };
+    if (process.env.MUSE_DEBUG) console.log('[update]', state.status, state.version || '', state.message || '');
     try {
       if (send) send('update:state', state);
     } catch {}
