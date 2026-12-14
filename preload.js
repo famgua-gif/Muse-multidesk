@@ -53,4 +53,18 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.on('pool:progress', handler);
     return () => ipcRenderer.removeListener('pool:progress', handler);
   },
+
+  updateState: () => ipcRenderer.invoke('update:state'),
+  updateCheck: () => ipcRenderer.invoke('update:check'),
+  updateDownload: () => ipcRenderer.invoke('update:download'),
+  updateInstall: () => ipcRenderer.invoke('update:install'),
+  onUpdate: (fn) => {
+    const handler = (_e, payload) => {
+      try {
+        fn(payload);
+      } catch {}
+    };
+    ipcRenderer.on('update:state', handler);
+    return () => ipcRenderer.removeListener('update:state', handler);
+  },
 });

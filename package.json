@@ -1,6 +1,6 @@
 {
   "name": "muse-launcher-desktop",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "private": true,
   "description": "Multi-account muse.ai desktop launcher: isolated browser session and proxy per account",
   "author": "famgua-gif",
@@ -25,6 +25,12 @@
     "appId": "com.muse.multidesk",
     "productName": "Muse Multidesk",
     "copyright": "Unofficial personal tool, unrelated to muse.ai",
+    "publish": {
+      "provider": "github",
+      "owner": "famgua-gif",
+      "repo": "Muse-multidesk",
+      "releaseType": "release"
+    },
     "directories": {
       "output": "dist",
       "buildResources": "build"
@@ -73,5 +79,8 @@
     "portable": {
       "artifactName": "Muse-Multidesk-Portable-${version}.${ext}"
     }
+  },
+  "dependencies": {
+    "electron-updater": "^6.8.11"
   }
 }

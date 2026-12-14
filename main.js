@@ -14,6 +14,7 @@ const browsersync = require('./src/browsersync');
 const loginbridge = require('./src/loginbridge');
 const loginurl = require('./src/loginurl');
 const sync = require('./src/sessionimport');
+const { createUpdater } = require('./src/updater');
 
 // Keep one data folder for both `npm start` and the installed exe, otherwise
 // packaging (productName) would move userData and orphan existing accounts.
@@ -23,6 +24,7 @@ let win = null;
 let store = null;
 let pool = null;
 let core = null;               // subscription-backed exits (one sing-box core per country)
+let updater = null;            // GitHub release feed, see src/updater.js
 let coreReady = null;          // resolves when the first subscription parse finishes
 const wired = new Set();      // partitions with download handlers attached
 const creds = new Map();      // partition -> { username, password } for proxy auth
@@ -1328,6 +1330,16 @@ app.whenReady().then(() => {
   // Site should see a plain Chrome UA, not Electron.
   app.userAgentFallback = app.userAgentFallback.replace(/\sElectron\/[\d.]+/, '').replace(/\smuse-launcher-desktop\/[\d.]+/i, '');
   registerIpc();
+  // Update feed is checked after the window settles; a slow or offline GitHub
+  // must never delay the first paint.
+  updater = createUpdater({
+    send: (channel, payload) => {
+      for (const w of BrowserWindow.getAllWindows()) {
+        if (!w.isDestroyed()) w.webContents.send(channel, payload);
+      }
+    },
+  });
+  updater.start();
   createWindow();
   startPoolKeeper();
   app.on('activate', () => { if (!win) createWindow(); });
@@ -1341,6 +1353,8 @@ app.commandLine.appendSwitch('force-webrtc-ip-handling-policy', 'disable_non_pro
 app.on('before-quit', () => {
   if (keeperTimer) clearInterval(keeperTimer);
   keeperTimer = null;
+  // Stop the recheck timer so a quit during a download does not schedule work.
+  if (updater) updater.stop();
   for (const id of [...locals.keys()]) closeLocal(id);
   // Sign-in bridges are separate browser processes; none should outlive the app.
   for (const bridge of [...bridges.values()]) {

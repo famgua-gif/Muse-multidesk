@@ -883,6 +883,82 @@ $('full').addEventListener('click', async () => {
   await window.api.fullscreen(state.fullscreen);
 });
 
+/* ---------- self update ---------- */
+// Only the states a person can act on are shown. 'checking', 'current' and
+// 'unsupported' stay quiet on purpose — the portable exe can never update and a
+// banner about that would just be noise on every launch.
+let updateDismissed = '';
+
+function renderUpdate(st) {
+  const box = $('update');
+  if (!box) return;
+  const go = $('updateGo');
+  const text = $('updateText');
+  if (!st) {
+    box.classList.add('hidden');
+    return;
+  }
+  const ver = st.version ? ` ${st.version}` : '';
+
+  if (st.status === 'available') {
+    if (updateDismissed === st.version) {
+      box.classList.add('hidden');
+      return;
+    }
+    box.classList.remove('hidden');
+    text.textContent = `Versi baru${ver} tersedia.`;
+    go.textContent = 'Download';
+    go.dataset.act = 'download';
+    go.disabled = false;
+    go.classList.remove('hidden');
+    return;
+  }
+
+  if (st.status === 'downloading') {
+    box.classList.remove('hidden');
+    text.textContent = `Mengunduh${ver} · ${Math.round(st.percent || 0)}%`;
+    go.classList.add('hidden');
+    return;
+  }
+
+  if (st.status === 'ready') {
+    box.classList.remove('hidden');
+    text.textContent = `Versi${ver || ' baru'} siap. Restart untuk pakai.`;
+    go.textContent = 'Restart';
+    go.dataset.act = 'install';
+    go.disabled = false;
+    go.classList.remove('hidden');
+    return;
+  }
+
+  if (st.status === 'error') {
+    // A failed check is not worth interrupting anyone for; it retries itself.
+    box.classList.add('hidden');
+    return;
+  }
+
+  box.classList.add('hidden');
+}
+
+$('updateGo').addEventListener('click', async () => {
+  const act = $('updateGo').dataset.act;
+  $('updateGo').disabled = true;
+  try {
+    if (act === 'install') await window.api.updateInstall();
+    else await window.api.updateDownload();
+  } catch (e) {
+    showStatus(String(e && e.message ? e.message : e), true);
+  }
+});
+
+$('updateLater').addEventListener('click', async () => {
+  const st = await window.api.updateState();
+  updateDismissed = (st && st.version) || '';
+  renderUpdate(null);
+});
+
+window.api.onUpdate(renderUpdate);
+
 (async function boot() {
   await refresh();
   const b = await window.api.boot();
@@ -891,4 +967,9 @@ $('full').addEventListener('click', async () => {
     state.fullscreen = true;
     window.api.fullscreen(true);
   }
+  // Covers the case where the check already finished before this window existed.
+  try {
+    const st = await window.api.updateState();
+    if (st && st.status !== 'idle') renderUpdate(st);
+  } catch {}
 })();
