@@ -78,6 +78,12 @@ function renderList() {
     const reg = acc.region && acc.region !== 'direct' ? acc.region.toUpperCase() : '';
     sub.textContent = acc.tag || (reg ? `${reg} exit` : acc.hasProxy ? acc.proxy.split('@').pop() : 'tanpa proxy');
     if (reg) sub.classList.add('region-badge');
+    if (acc.needsExit) {
+      const tag = document.createElement('em');
+      tag.className = 'noexit';
+      tag.textContent = 'no exit yet';
+      sub.append(' ', tag);
+    }
     // A country with no live exit and no core configs will refuse on open. Say so
     // here instead of letting the click fail for no visible reason.
     const ex = reg && state.exits ? state.exits[reg] : null;
@@ -797,7 +803,8 @@ $('add').addEventListener('click', () => {
 
     const directOpt = document.createElement('option');
     directOpt.value = 'direct';
-    directOpt.textContent = 'Tanpa proxy — pakai IP sendiri';
+    directOpt.textContent = 'Tanpa proxy (hanya kalau kau isi proxy manual)';
+    directOpt.disabled = true;
     regionSel.appendChild(directOpt);
 
     const regions = (await window.api.regions()).filter((r) => r.signup);
@@ -815,7 +822,7 @@ $('add').addEventListener('click', () => {
     regionSel.addEventListener('change', () => {
       hint.textContent =
         regionSel.value === 'direct'
-          ? 'Tanpa proxy: koneksi keluar lewat jaringan aslimu, locale/timezone tetap en-US.'
+          ? 'Tanpa proxy manual, akun ini tetap cari exit negara sendiri saat dibuka.'
           : 'Negara dipakai untuk exit IP + locale + timezone + Accept-Language sekaligus.';
     });
 

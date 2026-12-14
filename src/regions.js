@@ -184,7 +184,9 @@ function pickSignupRegion(hooks = {}) {
   const used = hooks.used || (() => 0);
   const rand = hooks.rand || Math.random;
 
-  const scored = signupRegions().map((r) => {
+  const scored = signupRegions()
+    .filter((r) => !(hooks.skipUnstable && r.unstable))
+    .map((r) => {
     const live = entries(r.cc);
     const seeds = seeded(r.cc);
     let w = 1 + live * 3 + (fresh(r.cc) ? 5 : 0) + Math.min(seeds, 4) * 0.5;
@@ -195,6 +197,7 @@ function pickSignupRegion(hooks = {}) {
     return { region: r, weight: Math.max(w, 0.01) };
   });
 
+  if (!scored.length) return DEFAULT_REGION;
   let roll = rand() * scored.reduce((s, x) => s + x.weight, 0);
   for (const x of scored) {
     roll -= x.weight;

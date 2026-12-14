@@ -155,10 +155,17 @@ async function applyFingerprint(id, region) {
 // owns the socket, so a stale hit costs one dropped connection, not a bad exit.
 const CORE_TTL = 5 * 60 * 1000;
 const coreHits = new Map(); // cc -> { ip, at }
+const bootedAt = Date.now();
 
 async function applyProxy(id) {
   const ses = wireDownloads(id);
-  const acc = store.get(id);
+  let acc = store.get(id);
+  // An account that never had a region was leaving from the real IP while the
+  // UI said nothing. It gets a country now instead of staying unproxied.
+  if (acc && acc.needsExit) {
+    const picked = pickRegion({ skipUnstable: true });
+    if (picked && picked.id) acc = store.assignRegion(id, picked.id) || acc;
+  }
   const region = regionOf(acc?.region);
   await applyFingerprint(id, region);
 
@@ -418,7 +425,7 @@ function regionsInUse() {
 }
 
 // New accounts get a random country, weighted by what actually has a live exit.
-function pickRegion() {
+function pickRegion(opts = {}) {
   const used = new Map();
   for (const acc of store.list()) {
     if (!acc.region || acc.region === 'direct') continue;
@@ -431,7 +438,16 @@ function pickRegion() {
     // when the free pool has nothing scraped for it.
     seeded: (cc) => pool.seedsFor(cc).length + (core ? core.count(cc) : 0),
     used: (id) => used.get(String(id).toLowerCase()) || 0,
+    // Auto-assignment must never hand an account a country measured dead right
+    // now; that produces an account that refuses to open.
+    skipUnstable: !!opts.skipUnstable,
   });
+}
+
+// Countries that measured no exit at all. Auto-fill avoids them.
+function deadCountry(cc) {
+  const r = regionOf(cc);
+  return !!(r && r.unstable);
 }
 
 // Free exits rot fast, so top up whatever the accounts actually use while the
@@ -682,10 +698,28 @@ function ensureOwnSeedFile() {
 }
 
 function registerIpc() {
-  ipcMain.handle('accounts:list', () => store.list());
+  ipcMain.handle('accounts:list', () => {
+    // Legacy accounts (created before regions) get a country on first refresh,
+    // so they can never sit there pretending to be proxied. Wait for the
+    // subscription configs before choosing, otherwise the pick is blind and can
+    // land on a country with nothing behind it.
+    const ready = core ? core.ready : true;
+    if (ready || Date.now() - bootedAt > 20000) {
+      try {
+        store.fillMissingRegions(
+          () => {
+            const r = pickRegion({ skipUnstable: true });
+            return r && r.id ? r.id : null;
+          },
+          deadCountry,
+        );
+      } catch {}
+    }
+    return store.list();
+  });
   ipcMain.handle('accounts:add', async (_e, name, region) => {
     const want = String(region || '').toLowerCase();
-    const chosen = !want || want === 'auto' ? pickRegion() : regionOf(want);
+    const chosen = !want || want === 'auto' ? pickRegion({ skipUnstable: true }) : regionOf(want);
     const acc = store.add(name, { region: chosen.id });
     // A brand new country has no verified exit yet; fill it in the background so
     // the first open is not a hard refusal.

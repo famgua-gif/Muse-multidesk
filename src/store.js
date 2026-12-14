@@ -39,6 +39,20 @@ function createStore(file, safeStorage) {
 
   const rawProxy = (acc) => decrypt(acc.proxyEnc || '') || acc.proxy || '';
 
+  // An account created before regions existed has no `region` key at all. It is
+  // not a user decision, it is a gap: opening it leaves from the real IP while
+  // the UI says nothing. Same for an account whose region was never touched and
+  // that has no manual proxy. Both are reported as needing an exit.
+  const regionTouched = (acc) => acc.regionPicked === true;
+
+  const needsExit = (acc) => {
+    if (rawProxy(acc)) return false;
+    // 'direct' is not a resting state any more: without a manual proxy an
+    // account has no exit, whatever the field says. Leaving it unproxied is the
+    // exact behaviour this launcher exists to avoid.
+    return !acc.region || acc.region === 'direct';
+  };
+
   const view = (acc) => ({
     id: acc.id,
     name: acc.name,
@@ -47,6 +61,7 @@ function createStore(file, safeStorage) {
     proxy: maskProxy(rawProxy(acc)),
     hasProxy: !!rawProxy(acc),
     region: acc.region || 'direct',
+    needsExit: needsExit(acc),
     strict: acc.strict !== false,
   });
 
@@ -79,7 +94,11 @@ function createStore(file, safeStorage) {
       if (patch.avatar && typeof patch.avatar.value === 'string') {
         acc.avatar = { type: patch.avatar.type === 'image' ? 'image' : 'text', value: patch.avatar.value };
       }
-      if (typeof patch.region === 'string') acc.region = patch.region.toLowerCase().slice(0, 8) || 'direct';
+      if (typeof patch.region === 'string') {
+        acc.region = patch.region.toLowerCase().slice(0, 8) || 'direct';
+        // Explicit choice: stop auto-filling this account later.
+        acc.regionPicked = true;
+      }
       if (typeof patch.strict === 'boolean') acc.strict = patch.strict;
       if (typeof patch.proxy === 'string') {
         const p = patch.proxy.trim();
@@ -101,6 +120,37 @@ function createStore(file, safeStorage) {
       state.accounts.splice(i, 1);
       persist();
       return true;
+    },
+    // Fill in an exit for accounts that never had one, and replace a country that
+    // is measured dead. `pick` is passed in so the store stays free of region
+    // policy; `isBad(cc)` marks countries that cannot serve an exit right now.
+    fillMissingRegions(pick, isBad) {
+      const bad = typeof isBad === 'function' ? isBad : () => false;
+      const done = [];
+      for (const acc of state.accounts) {
+        if (!needsExit(acc) && !(acc.region && !regionTouched(acc) && bad(acc.region))) continue;
+        if (rawProxy(acc)) continue;
+        let cc = null;
+        try {
+          cc = pick(acc) || null;
+        } catch {
+          cc = null;
+        }
+        if (!cc || cc === acc.region) continue;
+        acc.region = String(cc).toLowerCase().slice(0, 8);
+        acc.regionPicked = false;
+        done.push({ id: acc.id, cc: acc.region });
+      }
+      if (done.length) persist();
+      return done;
+    },
+    assignRegion(id, cc) {
+      const acc = find(id);
+      if (!acc) return null;
+      acc.region = String(cc || '').toLowerCase().slice(0, 8) || 'direct';
+      acc.regionPicked = false;
+      persist();
+      return view(acc);
     },
     settings: () => ({ ...state.settings }),
     setSettings(patch) {
