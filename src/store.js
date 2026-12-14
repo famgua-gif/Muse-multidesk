@@ -47,9 +47,12 @@ function createStore(file, safeStorage) {
 
   const needsExit = (acc) => {
     if (rawProxy(acc)) return false;
-    // 'direct' is not a resting state any more: without a manual proxy an
-    // account has no exit, whatever the field says. Leaving it unproxied is the
-    // exact behaviour this launcher exists to avoid.
+    // The user already decided how this account leaves. Respect it, including
+    // 'direct': an account that is already signed in is fine on the real
+    // connection. Only an account nobody ever chose anything for is filled in.
+    if (regionTouched(acc)) return false;
+    // No region at all, or 'direct' that nobody picked, means the field is a
+    // gap rather than a decision.
     return !acc.region || acc.region === 'direct';
   };
 
@@ -61,6 +64,9 @@ function createStore(file, safeStorage) {
     proxy: maskProxy(rawProxy(acc)),
     hasProxy: !!rawProxy(acc),
     region: acc.region || 'direct',
+    // True when the user made this choice by hand (a country or no proxy at all).
+    // The UI uses it to tell "you chose this" apart from "the exit failed".
+    regionPicked: acc.regionPicked === true,
     needsExit: needsExit(acc),
     strict: acc.strict !== false,
   });
@@ -81,7 +87,19 @@ function createStore(file, safeStorage) {
       const clean = String(name || 'Account').trim() || 'Account';
       const id = state.accounts.reduce((m, a) => Math.max(m, a.id), 0) + 1;
       const region = typeof opts.region === 'string' && opts.region ? opts.region.toLowerCase().slice(0, 8) : 'direct';
-      const acc = { id, name: clean, tag: '', avatar: { type: 'text', value: clean.slice(0, 2) }, proxy: '', proxyEnc: '', region, strict: true };
+      const acc = {
+        id,
+        name: clean,
+        tag: '',
+        avatar: { type: 'text', value: clean.slice(0, 2) },
+        proxy: '',
+        proxyEnc: '',
+        region,
+        // A country the user asked for is a decision, including 'direct'. An
+        // auto-picked country stays replaceable if it measures dead later.
+        regionPicked: opts.picked === true,
+        strict: true,
+      };
       state.accounts.push(acc);
       persist();
       return view(acc);

@@ -76,7 +76,8 @@ function renderList() {
     name.textContent = acc.name;
     const sub = document.createElement('small');
     const reg = acc.region && acc.region !== 'direct' ? acc.region.toUpperCase() : '';
-    sub.textContent = acc.tag || (reg ? `${reg} exit` : acc.hasProxy ? acc.proxy.split('@').pop() : 'tanpa proxy');
+    const noProxyLabel = acc.regionPicked ? 'IP asli · tanpa proxy' : 'tanpa proxy';
+    sub.textContent = acc.tag || (reg ? `${reg} exit` : acc.hasProxy ? acc.proxy.split('@').pop() : noProxyLabel);
     if (reg) sub.classList.add('region-badge');
     if (acc.needsExit) {
       const tag = document.createElement('em');
@@ -155,9 +156,11 @@ async function openAccount(id) {
     showStatus(`${res.region.toUpperCase()} exit · ${via} · proxy: ${res.proxy}${res.blocked ? ` · ${res.blocked} refused` : ''}`);
   } else if (acc.hasProxy) {
     showStatus(`proxy: ${res.proxy}`);
+  } else if (acc.regionPicked) {
+    // The user asked for this one on purpose. It is a choice, not a warning.
+    showStatus('tanpa proxy · IP asli (dipilih)');
   } else {
-    // Opening on the system connection while the user expects an exit is the
-    // exact confusion this line exists to kill.
+    // Reached only when the exit could not be prepared; nobody chose this.
     showStatus('tanpa proxy — IP asli. Buka Edit → Region untuk pasang exit negara.', true);
   }
 
@@ -803,8 +806,7 @@ $('add').addEventListener('click', () => {
 
     const directOpt = document.createElement('option');
     directOpt.value = 'direct';
-    directOpt.textContent = 'Tanpa proxy (hanya kalau kau isi proxy manual)';
-    directOpt.disabled = true;
+    directOpt.textContent = 'Tanpa proxy — pakai IP sendiri';
     regionSel.appendChild(directOpt);
 
     const regions = (await window.api.regions()).filter((r) => r.signup);
@@ -822,7 +824,7 @@ $('add').addEventListener('click', () => {
     regionSel.addEventListener('change', () => {
       hint.textContent =
         regionSel.value === 'direct'
-          ? 'Tanpa proxy manual, akun ini tetap cari exit negara sendiri saat dibuka.'
+          ? 'Tanpa proxy: koneksi keluar lewat jaringan aslimu. Pilihan ini dihormati — tidak akan diganti otomatis.'
           : 'Negara dipakai untuk exit IP + locale + timezone + Accept-Language sekaligus.';
     });
 

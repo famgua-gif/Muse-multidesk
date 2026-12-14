@@ -160,8 +160,9 @@ const bootedAt = Date.now();
 async function applyProxy(id) {
   const ses = wireDownloads(id);
   let acc = store.get(id);
-  // An account that never had a region was leaving from the real IP while the
-  // UI said nothing. It gets a country now instead of staying unproxied.
+  // An account nobody ever chose anything for was leaving from the real IP while
+  // the UI said nothing. It gets a country now. An account where the user picked
+  // "no proxy" is NOT one of those: needsExit is false and it stays as it is.
   if (acc && acc.needsExit) {
     const picked = pickRegion({ skipUnstable: true });
     if (picked && picked.id) acc = store.assignRegion(id, picked.id) || acc;
@@ -175,10 +176,12 @@ async function applyProxy(id) {
     const p = parseProxy(raw);
     creds.delete(partitionOf(id));
     if (!p.rules) {
-      await ses.setProxy({ mode: 'system' });
+      // 'direct' and not 'system': "pakai IP sendiri" has to mean the real
+      // connection, not whatever proxy the OS happens to be configured with.
+      await ses.setProxy({ mode: 'direct' });
       // Sockets opened through the previous proxy stay in the pool and survive
-      // setProxy. Reusing one after its upstream is gone fails midway through the
-      // handshake, which surfaces as a bogus certificate error. Drop them.
+      // setProxy. Reusing one after its upstream is gone fails midway through
+      // the handshake, which surfaces as a bogus certificate error. Drop them.
       ses.closeAllConnections();
       return { rules: '', masked: '', region };
     }
@@ -719,8 +722,11 @@ function registerIpc() {
   });
   ipcMain.handle('accounts:add', async (_e, name, region) => {
     const want = String(region || '').toLowerCase();
-    const chosen = !want || want === 'auto' ? pickRegion({ skipUnstable: true }) : regionOf(want);
-    const acc = store.add(name, { region: chosen.id });
+    const auto = !want || want === 'auto';
+    const chosen = auto ? pickRegion({ skipUnstable: true }) : regionOf(want);
+    // `picked` distinguishes "the user asked for this country" (or for no proxy
+    // at all) from "we chose it for them". Only the second is replaceable.
+    const acc = store.add(name, { region: chosen.id, picked: !auto });
     // A brand new country has no verified exit yet; fill it in the background so
     // the first open is not a hard refusal.
     if (chosen.cc) refreshRegion(chosen.cc).catch(() => {});
