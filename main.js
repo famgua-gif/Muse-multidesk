@@ -13,6 +13,7 @@ const { writePreload } = require('./src/fingerprint');
 const browsersync = require('./src/browsersync');
 const loginbridge = require('./src/loginbridge');
 const loginurl = require('./src/loginurl');
+const authcookies = require('./src/authcookies');
 const sync = require('./src/sessionimport');
 const { createUpdater } = require('./src/updater');
 
@@ -1019,19 +1020,14 @@ function loginInBrowser() {
   }
 }
 
-// A login is finished when the *provider* rewrote its own session cookie. A new
-// browser profile collects two or three Google cookies by itself the moment the
-// IdP loads, so counting any change ended the wait before the user had typed a
-// single address - and imported a jar with no session in it.
-const SESSION_DOMAINS = browsersync.DEFAULT_DOMAINS.filter(
-  (d) => !/google|youtube|gstatic|googleapis/i.test(d)
-);
-
-function isSessionCookie(c) {
-  const host = String((c && c.domain) || '').replace(/^\./, '').toLowerCase();
-  if (!host) return false;
-  return SESSION_DOMAINS.some((d) => host === d || host.endsWith('.' + d));
-}
+// A login is finished when the *provider* minted its own session cookie, not
+// when any cookie changed. A brand new browser profile collects two or three
+// analytics cookies the moment the sign-in page loads, so counting any change
+// ended the wait before the user had typed a single character - and imported a
+// jar with no session in it. The names that actually carry a session live in
+// src/authcookies, taken from a real signed-in jar.
+const isSessionCookie = authcookies.isAuthCookie;
+const sessionSignature = authcookies.signature;
 
 // Prefer an installed browser over the OS default: the default might be a
 // portable or work profile, and the bridge needs a Chromium build it can drive
@@ -1055,6 +1051,29 @@ function accountIdOfSession(ses) {
 }
 
 const bridges = new Map(); // account id -> bridge handle
+
+// A handoff replaces the popup with a signpost page. When the bridge closes
+// without ever producing a session, that page has to stop claiming the session
+// was taken automatically - so the popup that is showing it is registered here
+// by account, and the bridge can rewrite it.
+const signposts = new Map(); // account id -> (html: string) => void
+
+function setSignpost(sesObj, cc) {
+  const id = accountIdOfSession(sesObj);
+  if (id === null) return null;
+  const show = (html) => {
+    if (cc.isDestroyed()) {
+      signposts.delete(id);
+      return;
+    }
+    cc.loadURL(html).catch(() => {});
+  };
+  signposts.set(id, show);
+  cc.once('destroyed', () => {
+    if (signposts.get(id) === show) signposts.delete(id);
+  });
+  return show;
+}
 
 // Runs the sign-in in a real browser with this account's cookies already in it,
 // then pulls the jar back. The game is that Google trusts Brave/Chrome and the
@@ -1098,26 +1117,60 @@ async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
   // One profile per account, not one per browser: a shared profile would let the
   // previous account's session answer for the next one.
   const profileDir = path.join(app.getPath('userData'), 'bridge', found.id, `acc_${accId}`);
+  // The richest real profile is the seed. It is the one the user actually signs
+  // in with, so it carries the history Google wants and whatever provider
+  // session is still alive.
+  const seedProfile = found.profiles && found.profiles[0] ? found.profiles[0].profile : null;
   const bridge = await loginbridge.open({
     browserId: found.id,
     profileDir,
     url,
     cookies,
+    seed: seedProfile ? { userData: found.userData, profile: seedProfile } : null,
   });
   bridges.set(accId, bridge);
-  popupLog(`bridge ${found.name} acc=${accId} injected=${cookies.length} profile=${profileDir}`);
+  popupLog(
+    `bridge ${found.name} acc=${accId} injected=${bridge.injected}/${bridge.requested} seeded=${bridge.seeded} session_at_start=${authcookies.namesOf(cookies).join(',') || 'none'} profile=${profileDir}`
+  );
+  // A bridge that carries no session will be sent to the provider's sign-in
+  // page, and those pages ask Google, which refuses. Say it here rather than in
+  // a screenshot from the user.
+  if (!bridge.injected) popupLog(`bridge WARN no cookie landed in the profile acc=${accId}`);
 
-  // The callback rewrites the session rather than adding a cookie with a new
-  // name, so any changed cookie counts as "the user finished".
-  const baseline = new Set(cookies.map((c) => `${c.domain}|${c.name}|${c.value}`));
-  let applied = false;
+  // Watch for the rest of the window's life, not until the first pull. A login
+  // can land late (a password, then 2FA, then an OAuth consent), and a second
+  // integration can be connected from the same window - both only arrive after
+  // the first one. The signature of the session cookies is what gets compared,
+  // so a poll that finds nothing new costs one DevTools call and no write.
+  let lastSig = sessionSignature(cookies);
+  let pulls = 0;
+  let flagged = '';
   const timer = setInterval(async () => {
-    if (applied) return;
     if (bridge.isClosed()) {
       clearInterval(timer);
       if (bridges.get(accId) === bridge) bridges.delete(accId);
-      popupLog('bridge closed before a session change');
+      if (!pulls) {
+        // Nothing was ever imported. The page used to claim the session was
+        // taken automatically, which is a lie in exactly this case.
+        popupLog(`bridge closed with no session acc=${accId}`);
+        const show = signposts.get(accId);
+        if (show) show(loginNoticeHTML(found.name, flagged === 'rejected' ? 'rejected' : 'failed'));
+      } else {
+        popupLog(`bridge closed after ${pulls} pull(s) acc=${accId}`);
+      }
       return;
+    }
+    // Google answers an OAuth request it does not trust with its own wall page.
+    // That is a provider verdict, not a slow login, so waiting longer changes
+    // nothing - the popup is told the truth instead of "session is automatic".
+    if (!flagged) {
+      const where = await bridge.url();
+      if (/accounts\.google\./i.test(where) && /reject|may not be secure|signin\/rejected/i.test(where)) {
+        flagged = 'rejected';
+        popupLog(`bridge google rejected acc=${accId} ${where.slice(0, 200)}`);
+        const show = signposts.get(accId);
+        if (show) show(loginNoticeHTML(found.name, 'rejected'));
+      }
     }
     let snap;
     try {
@@ -1125,12 +1178,9 @@ async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
     } catch {
       return;
     }
-    const fresh = snap.cookies.filter(
-      (c) => isSessionCookie(c) && !baseline.has(`${c.domain}|${c.name}|${c.value}`)
-    );
-    if (!fresh.length) return;
-    applied = true;
-    clearInterval(timer);
+    const sig = sessionSignature(snap.cookies);
+    if (!sig || sig === lastSig) return;
+    lastSig = sig;
     try {
       const report = await sync.apply(app.getPath('userData'), accId, sesObj, snap);
       try {
@@ -1140,17 +1190,23 @@ async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
       applyFingerprint(accId, regionOf(acc && acc.region)).catch(() => {});
       const landed = report && report.cookies ? report.cookies.set : 0;
       const failed = report && report.cookies ? report.cookies.failed : 0;
-      popupLog(`bridge pulled acc=${accId} landed=${landed} failed=${failed} new=${fresh.length}`);
+      pulls++;
+      popupLog(
+        `bridge re-pulled acc=${accId} #${pulls} landed=${landed} failed=${failed} session=${authcookies.namesOf(snap.cookies).join(',')}`
+      );
+      // The page that started the flow is the one holding the account session;
+      // the signpost popup shares the session but is not a muse page.
       for (const w of BrowserWindow.getAllWindows()) {
-        if (!w.isDestroyed() && w.webContents.session === sesObj) {
-          w.webContents.reload();
-          break;
-        }
+        if (w.isDestroyed()) continue;
+        if (w.webContents.session !== sesObj) continue;
+        if (!/^https?:\/\//i.test(w.webContents.getURL() || '')) continue;
+        w.webContents.reload();
+        break;
       }
     } catch (e) {
       popupLog(`bridge apply failed ${e.message}`);
-    } finally {
-      if (bridges.get(accId) === bridge) bridges.delete(accId);
+      // Let the next poll retry the same jar instead of swallowing the change.
+      lastSig = '';
     }
   }, 4000);
 
@@ -1164,9 +1220,10 @@ function bridgeFromWindow(win, cc, url) {
   // provider's auth handler - the only place that knows where to land.
   const fromUrl = cc.getURL();
   popupLog(`bridge nav ${String(url).slice(0, 200)} from ${String(fromUrl).slice(0, 160)}`);
+  setSignpost(cc.session, cc);
   startBridgeLogin(cc.session, url, fromUrl)
     .then((where) => {
-      if (win.isDestroyed()) return;
+      if (win.isDestroyed() || cc.isDestroyed()) return;
       cc.loadURL(loginNoticeHTML(where)).catch(() => {});
     })
     .catch((e) => popupLog(`bridge failed ${e.message}`));
@@ -1175,7 +1232,22 @@ function bridgeFromWindow(win, cc, url) {
 // The page wanted a popup and keeps its handle, so the popup has to exist even
 // though the real work moved to the browser. This turns it into a signpost
 // instead of a blank window that looks like a failure.
-function loginNoticeHTML(where) {
+function loginNoticeHTML(where, state = 'waiting') {
+  const safe = String(where).replace(/[<>&]/g, '');
+  const bodies = {
+    waiting: `
+  <h1><span class="dot"></span>Login dibuka di ${safe}</h1>
+  <p>Selesaikan login di jendela browser yang baru terbuka, lalu kembali ke sini.</p>
+  <p>Sesi diambil otomatis setelah login selesai &mdash; halaman ini akan memuat ulang sendiri. Jendela ini boleh ditutup.</p>`,
+    rejected: `
+  <h1><span class="dot bad"></span>${safe} menolak login dari sesi ini</h1>
+  <p>Google menjawab &ldquo;this browser or app may not be secure&rdquo; untuk permintaan tadi, jadi tidak ada sesi yang bisa diambil.</p>
+  <p>Yang bekerja: buka <code>elevenlabs.io</code> di ${safe} atau Chrome biasa, login di sana, lalu tekan <code>Sinkron dari browser</code> di app ini. Jendela ini boleh ditutup.</p>`,
+    failed: `
+  <h1><span class="dot bad"></span>Jendela ${safe} ditutup sebelum login selesai</h1>
+  <p>Tidak ada sesi yang terambil, jadi akun ini masih seperti sebelumnya.</p>
+  <p>Ulangi Connect dan selesaikan login di jendela browser sampai kembali ke halaman app. Atau login lewat browser biasa lalu pakai <code>Sinkron dari browser</code>.</p>`,
+  };
   const html = `<!doctype html><meta charset="utf-8"><title>Login di browser</title>
 <style>
   :root { color-scheme: dark }
@@ -1186,11 +1258,9 @@ function loginNoticeHTML(where) {
   p { margin:0; color:#a7aab8 }
   code { background:#1d1f29; padding:2px 6px; border-radius:6px; color:#cfd2e0 }
   .dot { width:8px; height:8px; border-radius:50%; background:#7c5cff; display:inline-block; margin-right:8px }
+  .dot.bad { background:#ff6b6b }
 </style>
-<body>
-  <h1><span class="dot"></span>Login dibuka di ${where.replace(/[<>&]/g, '')}</h1>
-  <p>Selesaikan login di jendela browser yang baru terbuka, lalu kembali ke sini.</p>
-  <p>Sesi diambil otomatis setelah login selesai &mdash; halaman ini akan memuat ulang sendiri. Jendela ini boleh ditutup.</p>
+<body>${bodies[state] || bodies.waiting}
 </body>`;
   return 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
 }
@@ -1258,6 +1328,7 @@ function popupHandler(wc) {
     if (notice) {
       // The page navigates the fresh window itself, so wait for the create to
       // settle and replace that load with the signpost.
+      setSignpost(cc.session, cc);
       setImmediate(() => {
         if (child.isDestroyed()) return;
         cc.loadURL(loginNoticeHTML(notice)).catch(() => {});

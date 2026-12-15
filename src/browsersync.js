@@ -245,15 +245,30 @@ function launchBrowser(exe, userDataDir, { headless = true, startUrl = 'about:bl
     '--remote-debugging-port=0',
     '--no-first-run',
     '--no-default-browser-check',
-    '--disable-extensions',
-    '--disable-component-extensions-with-background-pages',
-    '--disable-background-networking',
-    '--disable-sync',
-    '--disable-gpu',
     '--mute-audio',
-    '--window-size=480,720',
   ];
-  if (headless) args.push('--headless=new');
+  if (headless) {
+    // Harvest only. The profile is copied anyway, so anything that makes the
+    // launch cheaper is free here.
+    args.push(
+      '--headless=new',
+      '--disable-extensions',
+      '--disable-component-extensions-with-background-pages',
+      '--disable-background-networking',
+      '--disable-sync',
+      '--disable-gpu',
+    );
+  } else {
+    // Headed bridge: a real sign-in has to happen in this window, so it must
+    // look like a browser a person just opened. Every "strip the browser down"
+    // flag is a signal that this is a script, and Google reads them as one -
+    // "this browser or app may not be secure" is exactly that verdict. Extensions
+    // and sync stay on, and the automation flag is cleared.
+    args.push(
+      '--disable-blink-features=AutomationControlled',
+      '--window-size=520,780',
+    );
+  }
   args.push(startUrl);
   const child = spawn(exe, args, { stdio: ['ignore', 'ignore', 'pipe'], windowsHide: true });
   return new Promise((resolve, reject) => {
@@ -419,6 +434,7 @@ module.exports = {
   launchBrowser,
   devtools,
   killTree,
+  stageProfile,
   DEFAULT_DOMAINS,
   DEFAULT_ORIGINS,
   BROWSERS,
