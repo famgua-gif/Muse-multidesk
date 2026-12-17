@@ -89,4 +89,21 @@ ok('a handler handed over directly lands on its redirectUrl, not the handler', (
   assert.ok(!/__\/auth\/handler/.test(landed), landed);
 });
 
-console.log(`\nRESULT: loginurl ${pass}/9`);
+ok('Facebook and Meta sign-in popups are recognised as login popups', () => {
+  const { isAuthPopupUrl } = require('../src/loginurl');
+  const fb = 'https://www.facebook.com/v19.0/dialog/oauth?client_id=1&redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb&state=x';
+  assert.equal(isLoginUrl(fb), true);
+  assert.equal(isAuthPopupUrl(fb), true);
+  assert.equal(isLoginUrl('https://www.facebook.com/login.php?next=x'), true);
+  assert.equal(isLoginUrl('https://accounts.meta.com/login'), true);
+  // A plain Facebook page in a popup is not a sign-in.
+  assert.equal(isLoginUrl('https://www.facebook.com/museai/photos'), false);
+  assert.equal(isAuthPopupUrl('https://www.facebook.com/museai/photos'), false);
+});
+
+ok('a Facebook dialog URL is handed to the browser as-is', () => {
+  const fb = 'https://www.facebook.com/v19.0/dialog/oauth?client_id=1&redirect_uri=https%3A%2F%2Fmuse.ai%2Fcb&state=x';
+  assert.equal(returnUrl(fb, 'https://muse.ai/'), fb);
+});
+
+console.log(`\nRESULT: loginurl ${pass}/11`);

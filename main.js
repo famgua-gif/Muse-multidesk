@@ -1366,7 +1366,7 @@ function popupHandler(wc) {
         minHeight: 240,
         autoHideMenuBar: true,
         backgroundColor: '#12131a',
-        ...(passkeyDisabled() ? {} : { webPreferences: { preload: path.join(__dirname, 'popup-preload.js') } }),
+        ...(passkeyDisabled() ? { webPreferences: { preload: path.join(__dirname, 'popup-preload.js') } } : {}),
       },
     };
   });

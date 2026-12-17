@@ -15,11 +15,21 @@
 // because the account's session cookies are already in the bridge profile the
 // handshake can finish without a password at all.
 
-const LOGIN_HOSTS = /^(accounts\.google\.[a-z.]+|accounts\.youtube\.com|appleid\.apple\.com|login\.microsoftonline\.com)$/i;
+const LOGIN_HOSTS = /^(accounts\.google\.[a-z.]+|accounts\.youtube\.com|appleid\.apple\.com|login\.microsoftonline\.com|accounts\.meta\.com)$/i;
+
+// Facebook/Meta opens its login as a Meta dialog on a regular www/m subdomain
+// rather than on a dedicated accounts host, so the host alone cannot decide:
+// a plain facebook.com page in a popup is not a sign-in, but the OAuth/login
+// dialog is. These are the paths the dialog and its recovery branches use.
+const FACEBOOK_HOSTS = /^(?:[a-z0-9-]+\.)?facebook\.com$/i;
+const FACEBOOK_LOGIN_PATH = /^\/(?:v\d+\.\d+\/dialog\/oauth|dialog\/oauth|login(?:\.php)?\/?|r\.php|checkpoint|recover|oauth|platform\/dialog\/oauth)/i;
 
 function isLoginUrl(url) {
   try {
-    return LOGIN_HOSTS.test(new URL(url).hostname);
+    const u = new URL(url);
+    if (LOGIN_HOSTS.test(u.hostname)) return true;
+    if (FACEBOOK_HOSTS.test(u.hostname) && FACEBOOK_LOGIN_PATH.test(u.pathname)) return true;
+    return false;
   } catch {
     return false;
   }
@@ -32,6 +42,22 @@ function isLoginUrl(url) {
 // the redirect to Google arrives, and when the redirect never fires the window
 // just sits there. Treat it as the start of the login and hand it off at once.
 function isAuthPopupUrl(url) {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'https:') return false;
+    if (isProviderHandlerUrl(url)) return true;
+    // Meta's OAuth dialog: the sign-in page for "connect Facebook" integrations.
+    if (FACEBOOK_HOSTS.test(u.hostname) && FACEBOOK_LOGIN_PATH.test(u.pathname)) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+// The provider's own popup shim (Firebase auth handler). It carries redirectUrl
+// naming where the flow was headed, which is what returnUrl() rewrites to.
+// Meta's OAuth dialog is a real provider page and must be opened as-is.
+function isProviderHandlerUrl(url) {
   try {
     const u = new URL(url);
     if (u.protocol !== 'https:') return false;
@@ -59,7 +85,7 @@ function returnUrl(idpUrl, fromUrl) {
     // Google carries the account cookies' path through the handler, not this
     // URL, so landing here directly would just show the handler in a real
     // browser. Prefer redirectUrl; the handler's own host is the fallback.
-    if (isAuthPopupUrl(idpUrl)) {
+    if (isProviderHandlerUrl(idpUrl)) {
       for (const key of RETURN_PARAMS) {
         const value = idp.searchParams.get(key);
         if (!value) continue;
@@ -142,4 +168,4 @@ function providerOrigin(idp, fromUrl) {
   return null;
 }
 
-module.exports = { LOGIN_HOSTS, RETURN_PARAMS, isLoginUrl, isAuthPopupUrl, returnUrl, providerOrigin };
+module.exports = { LOGIN_HOSTS, RETURN_PARAMS, isLoginUrl, isAuthPopupUrl, isProviderHandlerUrl, returnUrl, providerOrigin };
