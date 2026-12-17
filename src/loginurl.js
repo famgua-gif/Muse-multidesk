@@ -25,6 +25,23 @@ function isLoginUrl(url) {
   }
 }
 
+// Firebase's auth handler is the page that opens the sign-in popup. It lives on
+// the provider's own host (elevenlabs.io/__/auth/handler) rather than on an IdP,
+// so isLoginUrl does not see it - but it is the very first thing the popup loads.
+// Letting it through means an in-app window exists for a second or two before
+// the redirect to Google arrives, and when the redirect never fires the window
+// just sits there. Treat it as the start of the login and hand it off at once.
+function isAuthPopupUrl(url) {
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'https:') return false;
+    if (u.pathname === '/__/auth/handler') return true;
+    return u.searchParams.get('authType') === 'signInViaPopup';
+  } catch {
+    return false;
+  }
+}
+
 // Parameters that describe "where to go afterwards", in the order they are worth
 // trusting. `redirectUrl` is the provider's own page; `continue` is Google's.
 const RETURN_PARAMS = ['redirectUrl', 'continueUrl', 'continue', 'next'];
@@ -36,7 +53,30 @@ function returnUrl(idpUrl, fromUrl) {
   } catch {
     return idpUrl;
   }
-  if (!/^accounts\.google\./i.test(idp.hostname)) return idpUrl;
+  if (!/^accounts\.google\./i.test(idp.hostname)) {
+    // Handed over straight from the provider's popup handler: the redirectUrl
+    // it carries is the page the flow would have resumed on after sign-in.
+    // Google carries the account cookies' path through the handler, not this
+    // URL, so landing here directly would just show the handler in a real
+    // browser. Prefer redirectUrl; the handler's own host is the fallback.
+    if (isAuthPopupUrl(idpUrl)) {
+      for (const key of RETURN_PARAMS) {
+        const value = idp.searchParams.get(key);
+        if (!value) continue;
+        let target;
+        try {
+          target = new URL(value, idp);
+        } catch {
+          continue;
+        }
+        if (target.protocol !== 'https:') continue;
+        if (isLoginUrl(target.toString())) continue;
+        return target.toString();
+      }
+      return idp.origin + '/';
+    }
+    return idpUrl;
+  }
 
   const candidates = [];
 
@@ -102,4 +142,4 @@ function providerOrigin(idp, fromUrl) {
   return null;
 }
 
-module.exports = { LOGIN_HOSTS, RETURN_PARAMS, isLoginUrl, returnUrl, providerOrigin };
+module.exports = { LOGIN_HOSTS, RETURN_PARAMS, isLoginUrl, isAuthPopupUrl, returnUrl, providerOrigin };

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, session, shell, dialog, nativeTheme, net } = require('electron');
+﻿const { app, BrowserWindow, ipcMain, session, shell, dialog, nativeTheme, net } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const netTcp = require('node:net');
@@ -387,12 +387,12 @@ async function runDiag(id) {
       add('exit ip', false, 'probe failed through ' + up.label);
     } else {
       const match = String(j.countryCode || '').toUpperCase() === region.cc;
-      add('exit ip', match, `${j.query} · ${j.countryCode} · ${j.isp || '?'} · ${Date.now() - started}ms`);
+      add('exit ip', match, `${j.query} Â· ${j.countryCode} Â· ${j.isp || '?'} Â· ${Date.now() - started}ms`);
     }
   }
 
   add('timezone', true, `${region.timezone} (patched in renderer)`);
-  add('locale', true, `${region.locale} · ${region.acceptLanguage}`);
+  add('locale', true, `${region.locale} Â· ${region.acceptLanguage}`);
   add('webrtc', true, 'force-webrtc-ip-handling-policy=disable_non_proxied_udp');
 
   return { ok: checks.every((c) => c.pass), region: region.id, checks };
@@ -826,7 +826,7 @@ function registerIpc() {
 
   ipcMain.handle('region:diag', (_e, id) => runDiag(id));
 
-  // ── browser session sync ──────────────────────────────────────────────────
+  // â”€â”€ browser session sync â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   // Read a real browser's session through the DevTools protocol and hand the
   // cookies to one partition. The user's browser is never modified: the profile
   // is copied out first (via a shadow snapshot when a running browser holds the
@@ -842,12 +842,12 @@ function registerIpc() {
       try { e.sender.send('sync:progress', p); } catch {}
     };
     try {
-      send({ stage: 'stage', text: 'Menyalin profil browser…' });
+      send({ stage: 'stage', text: 'Menyalin profil browserâ€¦' });
       const snap = await browsersync.harvest({
         browserId: opts.browserId,
         profile: opts.profile,
       });
-      send({ stage: 'import', text: `${snap.cookies.length} cookie terbaca, memasang…` });
+      send({ stage: 'import', text: `${snap.cookies.length} cookie terbaca, memasangâ€¦` });
       const ses = wireDownloads(id);
       const report = await sync.apply(app.getPath('userData'), id, ses, snap);
       // The partition already had a cookie jar; make the next load use the new one.
@@ -1010,6 +1010,7 @@ function passkeyDisabled() {
 // so the browser login transfers cleanly.
 // Host detection and the "where does the bridge land" rule live in src/loginurl.
 const isLoginUrl = loginurl.isLoginUrl;
+const isAuthPopupUrl = loginurl.isAuthPopupUrl;
 const returnUrl = loginurl.returnUrl;
 
 function loginInBrowser() {
@@ -1029,18 +1030,8 @@ function loginInBrowser() {
 const isSessionCookie = authcookies.isAuthCookie;
 const sessionSignature = authcookies.signature;
 
-// Prefer an installed browser over the OS default: the default might be a
-// portable or work profile, and the bridge needs a Chromium build it can drive
-// over DevTools.
-function installedBrowser() {
-  try {
-    const found = browsersync.detectBrowsers();
-    return found.length ? found[0] : null;
-  } catch {
-    return null;
-  }
-}
-
+// Which account owns this partition's session. The bridge needs it to seed the
+// right cookie jar and to remember the browser pick per account.
 function accountIdOfSession(ses) {
   try {
     for (const acc of store.list()) {
@@ -1050,46 +1041,116 @@ function accountIdOfSession(ses) {
   return null;
 }
 
-const bridges = new Map(); // account id -> bridge handle
+// Which browser the user is actually signed in with is not something the
+// launcher can guess: the browser holding the Facebook/Google session is rarely
+// the first one found on disk, and picking wrong means the provider answers the
+// bridge with its own wall. So the choice is asked once, at the moment Connect
+// needs a browser, and then remembered on the account - the next Connect goes
+// straight through.
+const pickWaiters = new Map();
 
-// A handoff replaces the popup with a signpost page. When the bridge closes
-// without ever producing a session, that page has to stop claiming the session
-// was taken automatically - so the popup that is showing it is registered here
-// by account, and the bridge can rewrite it.
-const signposts = new Map(); // account id -> (html: string) => void
-
-function setSignpost(sesObj, cc) {
-  const id = accountIdOfSession(sesObj);
-  if (id === null) return null;
-  const show = (html) => {
-    if (cc.isDestroyed()) {
-      signposts.delete(id);
-      return;
-    }
-    cc.loadURL(html).catch(() => {});
-  };
-  signposts.set(id, show);
-  cc.once('destroyed', () => {
-    if (signposts.get(id) === show) signposts.delete(id);
-  });
-  return show;
+function parseBrowserRef(ref) {
+  const [browserId, ...rest] = String(ref || '').split('|');
+  const profile = rest.join('|');
+  if (!browserId || !profile) return null;
+  return { browserId, profile };
 }
+
+// Resolve `<id>|<profile>` against what is installed right now. A remembered
+// browser that was uninstalled (or a renamed profile) simply fails here and the
+// picker asks again instead of launching something that is not there.
+function browserRef(ref, found) {
+  const want = parseBrowserRef(ref);
+  if (!want) return null;
+  const browser = (found || []).find((b) => b.id === want.browserId);
+  if (!browser) return null;
+  const profile = (browser.profiles || []).find((p) => p.profile === want.profile);
+  if (!profile) return null;
+  return { browser, profile: profile.profile };
+}
+
+function askLoginBrowser(acc, found) {
+  return new Promise((resolve) => {
+    const host = win && !win.isDestroyed() ? win : null;
+    if (!host) return resolve(null);
+    const requestId = `pick_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const timer = setTimeout(() => {
+      if (!pickWaiters.has(requestId)) return;
+      pickWaiters.delete(requestId);
+      popupLog(`bridge picker timeout acc=${acc ? acc.id : '-'}`);
+      resolve(null);
+    }, 90000);
+    pickWaiters.set(requestId, {
+      resolve: (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+    });
+    try {
+      host.webContents.send('bridge:pick', {
+        requestId,
+        accountId: acc ? acc.id : null,
+        accountName: acc ? acc.name : '',
+        browsers: (found || []).map((b) => ({
+          id: b.id,
+          name: b.name,
+          profiles: (b.profiles || []).map((p) => ({
+            profile: p.profile,
+            cookiesBytes: p.cookiesBytes,
+          })),
+        })),
+      });
+      // The picker lives in the launcher window; a minimised or covered window
+      // would leave the user looking at a stalled Connect.
+      if (host.isMinimized()) host.restore();
+      host.show();
+      host.focus();
+    } catch {
+      pickWaiters.delete(requestId);
+      clearTimeout(timer);
+      resolve(null);
+    }
+  });
+}
+
+ipcMain.handle('bridge:choose', (_e, payload = {}) => {
+  const requestId = String(payload.requestId || '');
+  const waiter = pickWaiters.get(requestId);
+  if (!waiter) return { ok: false, error: 'request sudah tidak aktif' };
+  pickWaiters.delete(requestId);
+  waiter.resolve(
+    payload.cancel
+      ? null
+      : {
+          browserId: String(payload.browserId || ''),
+          profile: String(payload.profile || ''),
+          remember: payload.remember !== false,
+        }
+  );
+  return { ok: true };
+});
+
+const bridges = new Map(); // account id -> bridge handle
+// A page that fires Connect three times opens three windows before the first
+// one has even started. This holds the account while the launch is in flight so
+// the duplicates die there instead of racing each other for the profile folder.
+const bridgeStarting = new Set();
 
 // Runs the sign-in in a real browser with this account's cookies already in it,
 // then pulls the jar back. The game is that Google trusts Brave/Chrome and the
 // OAuth callback still lands on the same muse account, because the account's
 // `hatch_sess` went into the bridge profile before the page opened.
 //
-// Resolves with the browser name once the window is up, so the caller can turn
-// the in-app popup into a signpost instead of a blank frame.
+// The browser is the user's own call. The one that can finish the login is the
+// one they are already signed in with, and that is not something this process
+// can read off disk - a folder with a big cookie file says nothing about who is
+// logged in. So Connect asks once, the answer is remembered on the account, and
+// every Connect after that goes straight through.
+//
+// Resolves with the browser name once the window is up, or null when the user
+// backed out of the picker.
 async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
-  const found = installedBrowser();
   const url = returnUrl(idpUrl, fromUrl);
-  if (!found) {
-    shell.openExternal(url).catch(() => {});
-    popupLog('bridge none -> system browser');
-    return 'system browser';
-  }
   const accId = accountIdOfSession(sesObj);
   if (accId === null) {
     shell.openExternal(url).catch(() => {});
@@ -1097,12 +1158,60 @@ async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
     return 'system browser';
   }
 
+  // A page that pushes Connect twice, or opens a popup that redirects once
+  // more, would otherwise launch two browsers on the same profile - and the
+  // second launch rebuilds the folder under the window the first one is using.
+  // A window opened seconds ago is that duplicate; an older one belongs to an
+  // earlier Connect and gets replaced.
   const previous = bridges.get(accId);
+  if (previous && !previous.isClosed() && Date.now() - (previous.startedAt || 0) < 20000) {
+    popupLog(`bridge already open acc=${accId} ${previous.browserName} - duplicate ignored`);
+    return previous.browserName;
+  }
   if (previous) {
     try {
       previous.close();
     } catch {}
     bridges.delete(accId);
+  }
+  if (bridgeStarting.has(accId)) {
+    popupLog(`bridge starting acc=${accId} - duplicate ignored`);
+    return null;
+  }
+
+  const found = browsersync.detectBrowsers();
+  if (!found.length) {
+    shell.openExternal(url).catch(() => {});
+    popupLog('bridge none -> system browser');
+    return 'system browser';
+  }
+
+  const acc = store.get(accId);
+  // Held from the first ask until the window exists, so a page that fires
+  // Connect again while the picker is open does not stack a second one.
+  bridgeStarting.add(accId);
+
+  let picked = browserRef(acc && acc.loginBrowser, found);
+  if (picked) {
+    popupLog(`bridge remembered ${picked.browser.name}/${picked.profile} acc=${accId}`);
+  } else {
+    const answer = await askLoginBrowser(acc, found);
+    if (!answer) {
+      bridgeStarting.delete(accId);
+      popupLog(`bridge picker cancelled acc=${accId}`);
+      return null;
+    }
+    picked = browserRef(`${answer.browserId}|${answer.profile}`, found);
+    if (!picked) {
+      const first = found[0];
+      const best = (first.profiles && first.profiles[0]) || null;
+      picked = { browser: first, profile: best ? best.profile : null };
+    }
+    if (answer.remember && picked.profile) {
+      try {
+        store.update(accId, { loginBrowser: `${picked.browser.id}|${picked.profile}` });
+      } catch {}
+    }
   }
 
   let cookies = [];
@@ -1114,23 +1223,33 @@ async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
     });
   } catch {}
 
-  // One profile per account, not one per browser: a shared profile would let the
-  // previous account's session answer for the next one.
-  const profileDir = path.join(app.getPath('userData'), 'bridge', found.id, `acc_${accId}`);
-  // The richest real profile is the seed. It is the one the user actually signs
-  // in with, so it carries the history Google wants and whatever provider
-  // session is still alive.
-  const seedProfile = found.profiles && found.profiles[0] ? found.profiles[0].profile : null;
-  const bridge = await loginbridge.open({
-    browserId: found.id,
-    profileDir,
-    url,
-    cookies,
-    seed: seedProfile ? { userData: found.userData, profile: seedProfile } : null,
-  });
+  // One profile per account and browser, not one per account: a shared profile
+  // would let the previous account's session answer for the next one, and
+  // switching the remembered browser must not reuse the old folder either.
+  const profileDir = path.join(app.getPath('userData'), 'bridge', picked.browser.id, `acc_${accId}`);
+  // The chosen profile is the seed. It is the one the user actually signs in
+  // with, so it carries the history Google wants and whatever provider session
+  // is still alive.
+  const seedProfile =
+    picked.profile ||
+    (picked.browser.profiles && picked.browser.profiles[0] ? picked.browser.profiles[0].profile : null);
+  let bridge;
+  try {
+    bridge = await loginbridge.open({
+      browserId: picked.browser.id,
+      profileDir,
+      url,
+      cookies,
+      seed: seedProfile ? { userData: picked.browser.userData, profile: seedProfile } : null,
+    });
+  } catch (e) {
+    bridgeStarting.delete(accId);
+    throw e;
+  }
   bridges.set(accId, bridge);
+  bridgeStarting.delete(accId);
   popupLog(
-    `bridge ${found.name} acc=${accId} injected=${bridge.injected}/${bridge.requested} seeded=${bridge.seeded} session_at_start=${authcookies.namesOf(cookies).join(',') || 'none'} profile=${profileDir}`
+    `bridge ${picked.browser.name}/${picked.profile} acc=${accId} injected=${bridge.injected}/${bridge.requested} seeded=${bridge.seeded} session_at_start=${authcookies.namesOf(cookies).join(',') || 'none'} profile=${profileDir}`
   );
   // A bridge that carries no session will be sent to the provider's sign-in
   // page, and those pages ask Google, which refuses. Say it here rather than in
@@ -1150,11 +1269,7 @@ async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
       clearInterval(timer);
       if (bridges.get(accId) === bridge) bridges.delete(accId);
       if (!pulls) {
-        // Nothing was ever imported. The page used to claim the session was
-        // taken automatically, which is a lie in exactly this case.
         popupLog(`bridge closed with no session acc=${accId}`);
-        const show = signposts.get(accId);
-        if (show) show(loginNoticeHTML(found.name, flagged === 'rejected' ? 'rejected' : 'failed'));
       } else {
         popupLog(`bridge closed after ${pulls} pull(s) acc=${accId}`);
       }
@@ -1162,14 +1277,12 @@ async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
     }
     // Google answers an OAuth request it does not trust with its own wall page.
     // That is a provider verdict, not a slow login, so waiting longer changes
-    // nothing - the popup is told the truth instead of "session is automatic".
+    // nothing.
     if (!flagged) {
       const where = await bridge.url();
       if (/accounts\.google\./i.test(where) && /reject|may not be secure|signin\/rejected/i.test(where)) {
         flagged = 'rejected';
         popupLog(`bridge google rejected acc=${accId} ${where.slice(0, 200)}`);
-        const show = signposts.get(accId);
-        if (show) show(loginNoticeHTML(found.name, 'rejected'));
       }
     }
     let snap;
@@ -1210,59 +1323,7 @@ async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
     }
   }, 4000);
 
-  return found.name;
-}
-
-// The Google page is reached by navigating a popup that the provider opened, not
-// by a fresh window.open, so the interception has to sit on navigation too.
-function bridgeFromWindow(win, cc, url) {
-  // cc.getURL() is still the page we were on before this navigation, i.e. the
-  // provider's auth handler - the only place that knows where to land.
-  const fromUrl = cc.getURL();
-  popupLog(`bridge nav ${String(url).slice(0, 200)} from ${String(fromUrl).slice(0, 160)}`);
-  setSignpost(cc.session, cc);
-  startBridgeLogin(cc.session, url, fromUrl)
-    .then((where) => {
-      if (win.isDestroyed() || cc.isDestroyed()) return;
-      cc.loadURL(loginNoticeHTML(where)).catch(() => {});
-    })
-    .catch((e) => popupLog(`bridge failed ${e.message}`));
-}
-
-// The page wanted a popup and keeps its handle, so the popup has to exist even
-// though the real work moved to the browser. This turns it into a signpost
-// instead of a blank window that looks like a failure.
-function loginNoticeHTML(where, state = 'waiting') {
-  const safe = String(where).replace(/[<>&]/g, '');
-  const bodies = {
-    waiting: `
-  <h1><span class="dot"></span>Login dibuka di ${safe}</h1>
-  <p>Selesaikan login di jendela browser yang baru terbuka, lalu kembali ke sini.</p>
-  <p>Sesi diambil otomatis setelah login selesai &mdash; halaman ini akan memuat ulang sendiri. Jendela ini boleh ditutup.</p>`,
-    rejected: `
-  <h1><span class="dot bad"></span>${safe} menolak login dari sesi ini</h1>
-  <p>Google menjawab &ldquo;this browser or app may not be secure&rdquo; untuk permintaan tadi, jadi tidak ada sesi yang bisa diambil.</p>
-  <p>Yang bekerja: buka <code>elevenlabs.io</code> di ${safe} atau Chrome biasa, login di sana, lalu tekan <code>Sinkron dari browser</code> di app ini. Jendela ini boleh ditutup.</p>`,
-    failed: `
-  <h1><span class="dot bad"></span>Jendela ${safe} ditutup sebelum login selesai</h1>
-  <p>Tidak ada sesi yang terambil, jadi akun ini masih seperti sebelumnya.</p>
-  <p>Ulangi Connect dan selesaikan login di jendela browser sampai kembali ke halaman app. Atau login lewat browser biasa lalu pakai <code>Sinkron dari browser</code>.</p>`,
-  };
-  const html = `<!doctype html><meta charset="utf-8"><title>Login di browser</title>
-<style>
-  :root { color-scheme: dark }
-  body { margin:0; height:100vh; display:flex; flex-direction:column; justify-content:center;
-         gap:14px; padding:28px; box-sizing:border-box; font:14px/1.55 system-ui, sans-serif;
-         background:#12131a; color:#e8e9f0 }
-  h1 { margin:0; font-size:16px; font-weight:600 }
-  p { margin:0; color:#a7aab8 }
-  code { background:#1d1f29; padding:2px 6px; border-radius:6px; color:#cfd2e0 }
-  .dot { width:8px; height:8px; border-radius:50%; background:#7c5cff; display:inline-block; margin-right:8px }
-  .dot.bad { background:#ff6b6b }
-</style>
-<body>${bodies[state] || bodies.waiting}
-</body>`;
-  return 'data:text/html;charset=utf-8,' + encodeURIComponent(html);
+  return picked.browser.name;
 }
 
 function popupHandler(wc) {
@@ -1270,54 +1331,64 @@ function popupHandler(wc) {
   // providers open the popup straight on the IdP, others open a plain window and
   // navigate it later, and a server redirect can land on the IdP too - so all
   // three entry points go through handoff().
+  //
+  // No window is created for these: the popup that used to be built here was
+  // dead weight that stacked behind the browser and had to be closed again, so
+  // the flow now goes picker -> browser with nothing in between.
   function handoff(targetUrl) {
-    const found = installedBrowser();
-    const where = found ? found.name : 'browser';
     const fromUrl = wc.getURL();
-    popupLog(`bridge login ${where} ${String(targetUrl).slice(0, 200)} from ${String(fromUrl).slice(0, 160)}`);
+    popupLog(`bridge login request ${String(targetUrl).slice(0, 200)} from ${String(fromUrl).slice(0, 160)}`);
     startBridgeLogin(wc.session, targetUrl, fromUrl).catch((e) =>
       popupLog(`bridge failed ${e.message}`)
     );
-    return where;
   }
 
-  let signpost = null; // browser name when the popup being created was handed off
   wc.setWindowOpenHandler(({ url, disposition, frameName }) => {
     const allowed = POPUP_OK.test(url);
     popupLog(`open ${disposition} frame=${frameName || '-'} ${allowed ? 'ALLOW' : 'DENY'} ${String(url).slice(0, 300)}`);
     if (!allowed) return { action: 'deny' };
-    signpost = null;
-    if (loginInBrowser() && isLoginUrl(url)) signpost = handoff(url);
+    // A sign-in window inside the app never finishes: Google refuses that flow
+    // here, so the window would only sit on a wall page next to the browser
+    // window that can actually complete it. No throwaway window - go straight
+    // to the browser. The provider's Firebase handler is the window's first
+    // URL, before the redirect to Google, so it is the same handoff.
+    if (loginInBrowser() && (isLoginUrl(url) || isAuthPopupUrl(url))) {
+      handoff(url);
+      return { action: 'deny' };
+    }
     return {
       action: 'allow',
       outlivesOpener: false,
       overrideBrowserWindowOptions: {
-        width: signpost ? 420 : 560,
-        height: signpost ? 320 : 780,
+        width: 560,
+        height: 780,
         minWidth: 360,
         minHeight: 240,
         autoHideMenuBar: true,
         backgroundColor: '#12131a',
-        ...(signpost || !passkeyDisabled() ? {} : { webPreferences: { preload: path.join(__dirname, 'popup-preload.js') } }),
+        ...(passkeyDisabled() ? {} : { webPreferences: { preload: path.join(__dirname, 'popup-preload.js') } }),
       },
     };
   });
   wc.on('did-create-window', (child) => {
     child.setMenuBarVisibility(false);
     const cc = child.webContents;
-    const notice = signpost;
-    signpost = null;
-    let moved = !!notice;
+    let moved = false;
     popupLog(`created ${cc.getURL() || '(pending)'}`);
 
     // The provider keeps the handle and drives the window itself, so an IdP URL
     // usually arrives as a navigation (or a redirect) rather than window.open.
+    // Either way the window is useless once the browser takes over, so it is
+    // closed instead of left behind holding a dead page.
     const intercept = (e, u) => {
-      if (!loginInBrowser() || !isLoginUrl(u)) return;
+      if (!loginInBrowser() || !(isLoginUrl(u) || isAuthPopupUrl(u))) return;
       e.preventDefault();
       if (moved) return;
       moved = true;
-      bridgeFromWindow(child, cc, u);
+      handoff(u);
+      setImmediate(() => {
+        if (!child.isDestroyed()) child.close();
+      });
     };
     cc.on('did-navigate', (_e, u) => popupLog(`navigate ${String(u).slice(0, 300)}`));
     cc.on('did-fail-load', (_e, code, desc, u) => popupLog(`fail ${code} ${desc} ${String(u).slice(0, 200)}`));
@@ -1325,15 +1396,6 @@ function popupHandler(wc) {
     cc.on('will-navigate', intercept);
     cc.on('will-redirect', intercept);
 
-    if (notice) {
-      // The page navigates the fresh window itself, so wait for the create to
-      // settle and replace that load with the signpost.
-      setSignpost(cc.session, cc);
-      setImmediate(() => {
-        if (child.isDestroyed()) return;
-        cc.loadURL(loginNoticeHTML(notice)).catch(() => {});
-      });
-    }
     child.on('closed', () => popupLog('closed'));
     popupHandler(cc);
   });

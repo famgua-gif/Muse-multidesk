@@ -11,7 +11,6 @@
 // account's cookies into it over DevTools, let the user sign in there, then pull
 // the cookie jar back. The user's own browser profile is never touched.
 const fsp = require('node:fs/promises');
-const fs = require('node:fs');
 const path = require('node:path');
 
 const {
@@ -76,14 +75,24 @@ async function open({ browserId, profileDir, url, cookies = [], domains = DEFAUL
   // do not fix it either - they land, and a dead session still bounces.
   //
   // Copying the real profile in first gives the window the history and the
-  // identity cookies it would have had anyway. Seeded only when the bridge
-  // profile has no cookie store yet, so a sign-in completed in a previous
-  // session is never overwritten by the seed.
+  // identity cookies it would have had anyway.
+  //
+  // Rebuilt on every launch, not only on the first one. The folder is a scratch
+  // copy: the durable record of a session is the harvested jar, so nothing here
+  // is worth keeping. A bridge folder that survives a failed sign-in keeps the
+  // leftovers of that failure - a rejected provider token, a consent flag, the
+  // half-written preferences of a window that was closed mid-redirect - and the
+  // provider starts answering that folder with the wall even though the same
+  // cookies work fine in a clean one. Any bridge for this account is already
+  // closed by the caller, so there is no live window to pull out from under.
   let seeded = false;
-  const hasStore = fs.existsSync(path.join(profileDir, 'Default', 'Network', 'Cookies'));
-  if (seed && !hasStore) {
+  if (seed) {
+    try {
+      await fsp.rm(profileDir, { recursive: true, force: true });
+    } catch {}
     const shadows = new ShadowReader();
     try {
+      await fsp.mkdir(profileDir, { recursive: true });
       await stageProfile({
         userData: seed.userData,
         profile: seed.profile,
@@ -193,6 +202,7 @@ async function open({ browserId, profileDir, url, cookies = [], domains = DEFAUL
     injected,
     requested: cookies.length,
     seeded,
+    startedAt: Date.now(),
     isClosed: () => dead,
     close,
     url: pageUrl,

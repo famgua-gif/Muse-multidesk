@@ -75,4 +75,18 @@ ok('non-https candidates are refused', () => {
   assert.equal(returnUrl(url, ''), 'https://elevenlabs.io/');
 });
 
-console.log(`\nRESULT: loginurl ${pass}/7`);
+ok('the provider popup handler is recognised as a login popup', () => {
+  const { isAuthPopupUrl } = require('../src/loginurl');
+  assert.equal(isAuthPopupUrl(HANDLER), true);
+  assert.equal(isAuthPopupUrl('https://elevenlabs.io/app/sign-in'), false);
+  assert.equal(isAuthPopupUrl('about:blank'), false);
+  assert.equal(isAuthPopupUrl('not a url'), false);
+});
+
+ok('a handler handed over directly lands on its redirectUrl, not the handler', () => {
+  const landed = returnUrl(HANDLER, 'https://elevenlabs.io/app/sign-in');
+  assert.ok(landed.startsWith('https://elevenlabs.io/app/sign-in?redirect='), landed);
+  assert.ok(!/__\/auth\/handler/.test(landed), landed);
+});
+
+console.log(`\nRESULT: loginurl ${pass}/9`);

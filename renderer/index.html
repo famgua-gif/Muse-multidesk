@@ -53,6 +53,26 @@
       </div>
     </div>
 
+    <div id="pick" class="hidden">
+      <div class="sheet">
+        <header>
+          <h2>Pilih browser login</h2>
+          <button id="pickClose" class="ghost">Batal</button>
+        </header>
+        <p class="hint" id="pickHint">Pilih browser yang sudah login ke layanan yang mau dihubungkan.</p>
+        <div id="pickList" class="picklist"></div>
+        <label class="pickremember">
+          <input id="pickRemember" type="checkbox" checked />
+          <span>Ingat pilihan ini untuk akun ini</span>
+        </label>
+        <div class="actions">
+          <button id="pickCancel" class="ghost">Batal</button>
+          <button id="pickGo" class="primary">Connect</button>
+        </div>
+        <div id="pickResult" class="result"></div>
+      </div>
+    </div>
+
     <script src="app.js"></script>
   </body>
 </html>

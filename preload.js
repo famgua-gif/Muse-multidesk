@@ -44,6 +44,18 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.on('sync:progress', handler);
     return () => ipcRenderer.removeListener('sync:progress', handler);
   },
+
+  // Sign-in bridge: main asks which browser to use, renderer answers.
+  bridgeChoose: (payload) => ipcRenderer.invoke('bridge:choose', payload),
+  onBridgePick: (fn) => {
+    const handler = (_e, payload) => {
+      try {
+        fn(payload);
+      } catch {}
+    };
+    ipcRenderer.on('bridge:pick', handler);
+    return () => ipcRenderer.removeListener('bridge:pick', handler);
+  },
   onPoolProgress: (fn) => {
     const handler = (_e, payload) => {
       try {

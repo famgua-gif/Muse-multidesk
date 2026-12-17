@@ -69,6 +69,9 @@ function createStore(file, safeStorage) {
     regionPicked: acc.regionPicked === true,
     needsExit: needsExit(acc),
     strict: acc.strict !== false,
+    // Browser the user picked for the sign-in bridge: `<browserId>|<profile>`.
+    // Empty means "ask at the next Connect".
+    loginBrowser: acc.loginBrowser || '',
   });
 
   const find = (id) => state.accounts.find((a) => a.id === Number(id));
@@ -99,6 +102,7 @@ function createStore(file, safeStorage) {
         // auto-picked country stays replaceable if it measures dead later.
         regionPicked: opts.picked === true,
         strict: true,
+        loginBrowser: '',
       };
       state.accounts.push(acc);
       persist();
@@ -118,6 +122,10 @@ function createStore(file, safeStorage) {
         acc.regionPicked = true;
       }
       if (typeof patch.strict === 'boolean') acc.strict = patch.strict;
+      if (typeof patch.loginBrowser === 'string') {
+        // Empty clears the memory so the next Connect asks again.
+        acc.loginBrowser = patch.loginBrowser.trim().slice(0, 80);
+      }
       if (typeof patch.proxy === 'string') {
         const p = patch.proxy.trim();
         // Credentials at rest go through DPAPI-backed safeStorage.

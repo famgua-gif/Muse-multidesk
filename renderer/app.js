@@ -176,6 +176,124 @@ async function openAccount(id) {
   host.appendChild(wv);
 }
 
+/* ---------- login browser picker ---------- */
+// Shown the moment a Connect would open a provider sign-in popup. The browser
+// that can finish the login is the one the user is already signed in with, so
+// they pick it here - once per account - and main launches the bridge with it.
+// One overlay only: a second request replaces the first instead of stacking.
+let pickState = null; // { requestId, selection }
+
+function closePick(cancel) {
+  const st = pickState;
+  pickState = null;
+  $('pick').classList.add('hidden');
+  $('pickList').textContent = '';
+  if (!st) return;
+  if (cancel) {
+    window.api.bridgeChoose({ requestId: st.requestId, cancel: true }).catch(() => {});
+  }
+}
+
+function showPick(payload) {
+  if (!payload || !payload.requestId) return;
+  if (pickState) closePick(true);
+  const list = $('pickList');
+  list.textContent = '';
+  const result = $('pickResult');
+  result.textContent = '';
+  result.className = 'result';
+  const who = payload.accountName ? `akun ${payload.accountName}` : 'akun ini';
+  $('pickHint').textContent = `Pilih browser yang sudah login ke layanan yang mau dihubungkan ke ${who}.`;
+
+  const browsers = Array.isArray(payload.browsers) ? payload.browsers : [];
+  const options = [];
+  for (const b of browsers) {
+    for (const p of b.profiles || []) {
+      options.push({
+        browserId: b.id,
+        browserName: b.name,
+        profile: p.profile,
+        cookiesBytes: p.cookiesBytes || 0,
+      });
+    }
+  }
+  if (!options.length) {
+    pickState = { requestId: payload.requestId, selection: null };
+    result.textContent = 'Tidak ada browser Chromium terpasang dengan profil.';
+    result.className = 'result bad';
+    $('pickGo').disabled = true;
+    $('pick').classList.remove('hidden');
+    return;
+  }
+
+  pickState = { requestId: payload.requestId, selection: options[0] };
+  for (const opt of options) {
+    const row = document.createElement('label');
+    row.className = 'pickopt';
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = 'pickbrowser';
+    radio.checked = opt === options[0];
+    const name = document.createElement('div');
+    name.className = 'pickname';
+    const b = document.createElement('b');
+    b.textContent = opt.browserName;
+    const s = document.createElement('small');
+    s.textContent = `Profil ${opt.profile}`;
+    name.append(b, s);
+    const size = document.createElement('span');
+    size.className = 'picksize';
+    size.textContent = `${Math.round(opt.cookiesBytes / 1024)} KB`;
+    row.append(radio, name, size);
+    if (opt === options[0]) row.classList.add('sel');
+    row.addEventListener('click', () => {
+      if (!pickState) return;
+      pickState.selection = opt;
+      for (const el of list.children) el.classList.remove('sel');
+      row.classList.add('sel');
+      radio.checked = true;
+    });
+    list.appendChild(row);
+  }
+  $('pickGo').disabled = false;
+  $('pickRemember').checked = true;
+  $('pick').classList.remove('hidden');
+  $('pickGo').focus();
+}
+
+async function confirmPick() {
+  const st = pickState;
+  if (!st || !st.selection) return;
+  const go = $('pickGo');
+  go.disabled = true;
+  $('pickResult').textContent = 'Membuka browser…';
+  const res = await window.api
+    .bridgeChoose({
+      requestId: st.requestId,
+      browserId: st.selection.browserId,
+      profile: st.selection.profile,
+      remember: $('pickRemember').checked,
+    })
+    .catch(() => ({ ok: false }));
+  if (!res || !res.ok) {
+    $('pickResult').textContent = 'Permintaan sudah kedaluwarsa. Klik Connect sekali lagi.';
+    $('pickResult').className = 'result bad';
+    go.disabled = false;
+    return;
+  }
+  pickState = null;
+  $('pick').classList.add('hidden');
+  $('pickList').textContent = '';
+}
+
+$('pickGo').addEventListener('click', confirmPick);
+$('pickCancel').addEventListener('click', () => closePick(true));
+$('pickClose').addEventListener('click', () => closePick(true));
+$('pick').addEventListener('click', (e) => {
+  if (e.target.id === 'pick') closePick(true);
+});
+window.api.onBridgePick((payload) => showPick(payload));
+
 /* ---------- modal ---------- */
 // A freshly imported cookie jar only takes effect on the next document load, so
 // the open webview for that account has to be re-navigated.
@@ -286,21 +404,32 @@ async function openConfig(id) {
     body.append(field('Region', regionSel), poolRow, diagBox);
 
     // ── browser session sync ───────────────────────────────
-    // Pulls cookies out of a real browser profile so this account starts already
-    // signed in to Google/muse instead of asking for the password again.
+    // The browser is no longer chosen here. Connect asks for it in its own
+    // popup and remembers the answer on the account, so this section only
+    // reports what is stored and lets the user drop it.
     const syncInfo = el('div', 'hint', 'memeriksa sesi tersimpan…');
-    const syncPick = document.createElement('select');
-    syncPick.className = 'proxy-kind';
-    syncPick.style.cssText = 'flex:1;padding:8px;border-radius:8px;border:1px solid var(--line);background:var(--panel-2);color:var(--text)';
-    const syncBtn = el('button', 'ghost', 'Sinkron dari browser');
-    const syncClearBtn = el('button', 'ghost', 'Hapus');
+    const loginInfo = el('div', 'hint', '');
+    const syncClearBtn = el('button', 'ghost', 'Hapus sesi');
     const syncRow = el('div', 'inline');
-    syncRow.append(syncPick, syncBtn, syncClearBtn);
+    syncRow.append(loginInfo, syncClearBtn);
+    loginInfo.style.flex = '1';
     const syncResult = el('div', 'result');
     body.append(field('Browser session', syncRow), syncInfo, syncResult);
 
-    let browsers = [];
-    let syncBusy = false;
+    const paintLoginBrowser = async () => {
+      let ref = '';
+      try {
+        const list = await window.api.list();
+        const fresh = list.find((a) => a.id === id);
+        ref = String((fresh && fresh.loginBrowser) || (acc && acc.loginBrowser) || '');
+      } catch {}
+      if (!ref) {
+        loginInfo.textContent = 'Browser login: belum dipilih, ditanya saat Connect.';
+        return;
+      }
+      const [bid, ...rest] = ref.split('|');
+      loginInfo.textContent = `Browser login: ${bid} · profil ${rest.join('|')}`;
+    };
 
     const paintSync = async () => {
       const snap = await window.api.syncStatus(id);
@@ -313,57 +442,10 @@ async function openConfig(id) {
       syncInfo.textContent = `${snap.cookies} cookie dari ${snap.domains.length} domain · ${snap.browserName || snap.browser}/${snap.profile} · ${when}${top ? ' · ' + top : ''}`;
     };
 
-    const offProgress = window.api.onSyncProgress((p) => {
-      if (p && p.text) syncResult.textContent = p.text;
-    });
-
     (async () => {
-      browsers = await window.api.syncDetect();
-      if (!browsers.length) {
-        syncPick.innerHTML = '';
-        const o = document.createElement('option');
-        o.textContent = 'tidak ada browser terdeteksi';
-        syncPick.appendChild(o);
-        syncBtn.disabled = true;
-        syncInfo.textContent = 'Tidak ada browser Chromium terpasang dengan profil cookie.';
-        return;
-      }
-      for (const b of browsers) {
-        for (const p of b.profiles) {
-          const o = document.createElement('option');
-          o.value = `${b.id}|${p.profile}`;
-          o.textContent = `${b.name} · ${p.profile} (${Math.round(p.cookiesBytes / 1024)} KB)`;
-          syncPick.appendChild(o);
-        }
-      }
-      paintSync();
+      await paintLoginBrowser();
+      await paintSync();
     })();
-
-    syncBtn.addEventListener('click', async () => {
-      if (syncBusy) return;
-      const [browserId, profile] = String(syncPick.value || '').split('|');
-      if (!browserId) return;
-      syncBusy = true;
-      syncBtn.disabled = true;
-      syncClearBtn.disabled = true;
-      syncResult.textContent = 'menyalin profil…';
-      const t0 = Date.now();
-      try {
-        const r = await window.api.syncHarvest(id, { browserId, profile });
-        if (!r.ok) {
-          syncResult.textContent = `gagal: ${r.error || r.code}`;
-          return;
-        }
-        const took = ((Date.now() - t0) / 1000).toFixed(1);
-        syncResult.textContent = `${r.cookies.set} cookie masuk (${r.cookies.failed} ditolak), ${r.storage.origins.length} origin storage · ${took}s`;
-        await paintSync();
-        if (r.reload) reloadAccount(id);
-      } finally {
-        syncBusy = false;
-        syncBtn.disabled = false;
-        syncClearBtn.disabled = false;
-      }
-    });
 
     syncClearBtn.addEventListener('click', async () => {
       syncClearBtn.disabled = true;
@@ -376,11 +458,6 @@ async function openConfig(id) {
         syncClearBtn.disabled = false;
       }
     });
-
-    const closeWatcher = () => {
-      try { offProgress(); } catch {}
-    };
-    body.addEventListener('remove', closeWatcher);
 
     const regions = await window.api.regions();
     for (const r of regions) {
@@ -866,6 +943,10 @@ $('modal').addEventListener('click', (e) => {
 });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    if (pickState) {
+      closePick(true);
+      return;
+    }
     hideModal();
     if (state.fullscreen) {
       state.fullscreen = false;
