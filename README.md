@@ -4,6 +4,17 @@ Multi-account `muse.ai` desktop launcher. Sign up, sign in and keep several acco
 
 Windows/Linux/macOS port of the `muse-launcher` Android app. Electron shell, no framework, no telemetry, no third-party service.
 
+## Preview GUI
+
+### Akun
+![Akun](docs/preview/akun.png)
+
+### Ruang AI
+![Ruang AI](docs/preview/ruang-ai.png)
+
+### Pusat Unduhan
+![Pusat Unduhan](docs/preview/unduhan.png)
+
 ## Bukan VPN / Not a VPN
 
 No traffic is tunnelled. Nothing is routed through a server we own, nothing is encrypted for you, no account is shared, no IP is hidden by this app.
