@@ -79,4 +79,24 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.on('update:state', handler);
     return () => ipcRenderer.removeListener('update:state', handler);
   },
+
+  // Media center (scan across accounts, download queue)
+  mediaList: () => ipcRenderer.invoke('media:list'),
+  mediaDir: () => ipcRenderer.invoke('media:dir'),
+  mediaClear: (id) => ipcRenderer.invoke('media:clear', id),
+  mediaView: (id, wcId) => ipcRenderer.invoke('media:view', id, wcId),
+  mediaScanPage: (id) => ipcRenderer.invoke('media:scanPage', id),
+  mediaScanAll: (ids) => ipcRenderer.invoke('media:scanAll', ids),
+  mediaDownload: (items) => ipcRenderer.invoke('media:download', items),
+  mediaStatus: () => ipcRenderer.invoke('media:status'),
+  mediaOpenDir: () => ipcRenderer.invoke('media:openDir'),
+  onMediaProgress: (fn) => {
+    const handler = (_e, payload) => {
+      try {
+        fn(payload);
+      } catch {}
+    };
+    ipcRenderer.on('media:progress', handler);
+    return () => ipcRenderer.removeListener('media:progress', handler);
+  },
 });

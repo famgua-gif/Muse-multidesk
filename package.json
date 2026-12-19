@@ -1,13 +1,13 @@
 {
   "name": "muse-launcher-desktop",
-  "version": "1.0.19",
+  "version": "1.1.0",
   "private": true,
   "description": "Multi-account muse.ai desktop launcher: isolated browser session and proxy per account",
   "author": "famgua-gif",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node --test",
+    "test": "node --test \"test/*.test.js\"",
     "selftest": "node src/localproxy.selftest.js && node src/regions.selftest.js && node test/store-region.test.js",
     "harvest": "node tools/harvest.js",
     "seeds": "node tools/verify-seeds.js",

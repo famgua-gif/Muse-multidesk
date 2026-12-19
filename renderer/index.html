@@ -1,22 +1,66 @@
 <!doctype html>
-<html lang="en">
+<html lang="id">
   <head>
     <meta charset="utf-8" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
-    <title>Muse Launcher</title>
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob: https:; media-src 'self' blob: https:; style-src 'self' 'unsafe-inline'; script-src 'self'" />
+    <title>Muse Multidesk</title>
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
     <aside id="side">
       <div class="brand">
-        <span class="dot"></span>
-        <strong>Muse Launcher</strong>
+        <div class="logo">M</div>
+        <div class="brand-text">
+          <strong>Muse Multidesk</strong>
+          <small>Launcher · AI Room</small>
+        </div>
       </div>
-      <input id="search" type="search" placeholder="Search name or tag" autocomplete="off" />
-      <div id="list"></div>
-      <div class="side-foot">
-        <button id="add" class="primary">+ New account</button>
-        <button id="settings">Settings</button>
+
+      <nav id="nav">
+        <button class="navbtn active" data-nav="accounts">
+          <span class="navico" aria-hidden="true">A</span>
+          <span>Akun</span>
+        </button>
+        <button class="navbtn" data-nav="room">
+          <span class="navico" aria-hidden="true">R</span>
+          <span>Ruang AI</span>
+        </button>
+        <button class="navbtn" data-nav="downloads">
+          <span class="navico" aria-hidden="true">D</span>
+          <span>Unduhan</span>
+        </button>
+      </nav>
+
+      <div id="accountsPane" class="side-pane">
+        <input id="search" type="search" placeholder="Cari nama atau tag" autocomplete="off" />
+        <div id="list"></div>
+        <div class="side-foot">
+          <button id="add" class="primary">+ Akun baru</button>
+        </div>
+      </div>
+
+      <div id="roomHintPane" class="side-pane hidden">
+        <div class="side-card">
+          <b>Ruang AI</b>
+          <p>Gabungkan akun Muse dan AI lain dalam satu meja debat, kolaborasi, atau revisi.</p>
+          <ul class="side-list">
+            <li>Login tiap AI tersimpan di partisi sendiri.</li>
+            <li>Akun Muse memakai sesi &amp; proxy akun aslinya.</li>
+            <li>Giliran bicara berjalan berurutan.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div id="dlHintPane" class="side-pane hidden">
+        <div class="side-card">
+          <b>Pusat Unduhan</b>
+          <p id="sideDlInfo">Memuat indeks media…</p>
+          <button id="sideOpenDir" class="ghost">Buka folder Muse</button>
+        </div>
+      </div>
+
+      <div class="side-bottom">
+        <button id="settings" class="ghost">Pengaturan</button>
       </div>
     </aside>
 
@@ -25,29 +69,126 @@
         <span id="updateText" class="update-text"></span>
         <span class="spacer"></span>
         <button id="updateGo" class="primary hidden">Download</button>
-        <button id="updateLater" class="ghost">Later</button>
+        <button id="updateLater" class="ghost">Nanti</button>
       </div>
-      <div id="bar">
-        <span id="title">No account selected</span>
-        <span class="spacer"></span>
-        <span id="status" class="muted"></span>
-        <button id="reload" title="Reload">Reload</button>
-        <button id="full" title="Fullscreen">Fullscreen</button>
-      </div>
-      <div id="view">
-        <div id="empty">
-          <h1>Muse Launcher</h1>
-          <p>Every account runs in its own isolated session with its own proxy.</p>
-          <p class="muted">Press <b>+ New account</b> to start.</p>
+
+      <section id="pane-accounts" class="pane">
+        <div id="bar">
+          <span id="title">Belum ada akun dipilih</span>
+          <span class="spacer"></span>
+          <span id="status" class="muted"></span>
+          <button id="reload" title="Muat ulang">Muat ulang</button>
+          <button id="full" title="Layar penuh">Layar penuh</button>
         </div>
-      </div>
+        <div id="view">
+          <div id="empty">
+            <h1>Muse Multidesk</h1>
+            <p>Setiap akun berjalan di sesi terisolasi dengan proxy dan regionnya sendiri.</p>
+            <p class="muted">Tekan <b>+ Akun baru</b> untuk mulai.</p>
+          </div>
+        </div>
+      </section>
+
+      <section id="pane-room" class="pane hidden">
+        <div class="pane-bar">
+          <div class="pane-title">
+            <strong>Ruang AI</strong>
+            <small>Akun Muse + AI lain berdiskusi sebagai satu tim</small>
+          </div>
+          <span class="spacer"></span>
+          <select id="roomMode" class="select" title="Mode diskusi">
+            <option value="debat">Debat</option>
+            <option value="kolaborasi">Kolaborasi</option>
+            <option value="revisi">Revisi</option>
+          </select>
+          <label class="inline-label">Ronde
+            <input id="roomRounds" class="num" type="number" min="1" max="6" value="1" />
+          </label>
+          <button id="roomStop" class="danger hidden">Stop</button>
+          <button id="roomStart" class="primary">Mulai sesi</button>
+        </div>
+        <div id="roomTopicRow">
+          <input id="roomTopic" type="text" placeholder="Topik atau pertanyaan untuk tim…" autocomplete="off" />
+        </div>
+        <div id="roomBody">
+          <aside id="roomSide">
+            <div class="room-side-head">
+              <b>Peserta</b>
+              <span id="roomCount" class="pill">0</span>
+            </div>
+            <div id="roomParticipants"></div>
+            <div class="room-add">
+              <div class="room-add-label">Tambah peserta</div>
+              <div id="roomAddProviders" class="provider-grid"></div>
+              <button id="roomAddMuse" class="ghost">+ Akun Muse</button>
+            </div>
+          </aside>
+
+          <section id="roomStageWrap">
+            <div id="roomStageHead">
+              <span id="roomActiveName" class="muted">Belum ada peserta</span>
+              <span class="spacer"></span>
+              <span id="roomStatus" class="muted"></span>
+              <button id="roomReload" class="ghost small">Muat ulang</button>
+              <button id="roomLogin" class="ghost small">Tampilkan layar</button>
+            </div>
+            <div id="roomStage"></div>
+            <div id="roomEmpty">
+              <h2>Meja masih kosong</h2>
+              <p>Tambahkan akun Muse atau AI dari panel kiri, lalu tulis topik dan tekan <b>Mulai sesi</b>.</p>
+            </div>
+          </section>
+
+          <aside id="roomLogPanel">
+            <div class="room-log-head">
+              <b>Transkrip</b>
+              <span class="spacer"></span>
+              <button id="roomCopy" class="ghost small">Salin</button>
+              <button id="roomClear" class="ghost small">Bersihkan</button>
+            </div>
+            <div id="roomLog"></div>
+          </aside>
+        </div>
+      </section>
+
+      <section id="pane-downloads" class="pane hidden">
+        <div class="pane-bar">
+          <div class="pane-title">
+            <strong>Pusat Unduhan</strong>
+            <small id="dlSubtitle">Pindai semua akun untuk foto &amp; video</small>
+          </div>
+          <span class="spacer"></span>
+          <button id="dlScan" class="primary">Scan semua akun</button>
+          <button id="dlScanPage" class="ghost">Halaman ini</button>
+          <button id="dlOpenDir" class="ghost">Buka folder</button>
+        </div>
+        <div id="dlToolbar">
+          <div id="dlFilters" class="chips"></div>
+          <span class="spacer"></span>
+          <label class="check-all"><input id="dlSelectAll" type="checkbox" /> Pilih semua</label>
+        </div>
+        <div id="dlStatus" class="dl-status hidden"></div>
+        <div id="dlGrid"></div>
+        <div id="dlFoot">
+          <span id="dlCount" class="muted">0 media</span>
+          <span class="spacer"></span>
+          <button id="dlClear" class="ghost">Bersihkan indeks</button>
+          <button id="dlPageBtn" class="ghost">Halaman ini</button>
+          <button id="dlSelectedBtn" class="primary">Download dipilih</button>
+          <button id="dlAllBtn" class="ghost">Download semua</button>
+        </div>
+        <div id="dlProgressWrap" class="hidden">
+          <div class="dl-progress-head"><b>Antrean download</b><span class="spacer"></span><span id="dlQueueInfo" class="muted"></span></div>
+          <div id="dlProgress"></div>
+        </div>
+      </section>
     </main>
 
     <div id="modal" class="hidden">
       <div class="sheet">
         <header>
           <h2 id="modalTitle">Account</h2>
-          <button id="modalClose" class="ghost">Close</button>
+          <button id="modalClose" class="ghost">Tutup</button>
         </header>
         <div id="modalBody"></div>
       </div>
@@ -65,14 +206,19 @@
           <input id="pickRemember" type="checkbox" checked />
           <span>Ingat pilihan ini untuk akun ini</span>
         </label>
+        <div id="pickResult" class="result"></div>
         <div class="actions">
           <button id="pickCancel" class="ghost">Batal</button>
           <button id="pickGo" class="primary">Connect</button>
         </div>
-        <div id="pickResult" class="result"></div>
       </div>
     </div>
 
+    <div id="toasts"></div>
+
     <script src="app.js"></script>
+    <script src="downloads.js"></script>
+    <script src="room-adapters.js"></script>
+    <script src="room.js"></script>
   </body>
 </html>

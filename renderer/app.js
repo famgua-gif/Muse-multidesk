@@ -6,8 +6,39 @@ const state = {
   query: '',
   view: null,
   fullscreen: false,
+  viewMode: 'accounts',
   exits: null,     // { CC: { live, configs } } or null before the first read
 };
+
+function showToast(text, kind) {
+  const box = $('toasts');
+  if (!box) return;
+  const t = el('div', 'toast' + (kind ? ' ' + kind : ''), text);
+  box.appendChild(t);
+  setTimeout(() => {
+    try { t.remove(); } catch {}
+  }, 4200);
+}
+
+function switchView(name) {
+  const mode = ['accounts', 'room', 'downloads'].includes(name) ? name : 'accounts';
+  state.viewMode = mode;
+  try { localStorage.setItem('muse.nav', mode); } catch {}
+  document.querySelectorAll('.navbtn').forEach((b) => b.classList.toggle('active', b.dataset.nav === mode));
+  $('pane-accounts').classList.toggle('hidden', mode !== 'accounts');
+  $('pane-room').classList.toggle('hidden', mode !== 'room');
+  $('pane-downloads').classList.toggle('hidden', mode !== 'downloads');
+  $('accountsPane').classList.toggle('hidden', mode !== 'accounts');
+  $('roomHintPane').classList.toggle('hidden', mode !== 'room');
+  $('dlHintPane').classList.toggle('hidden', mode !== 'downloads');
+  if (typeof window.onMuseViewChange === 'function') {
+    try { window.onMuseViewChange(mode); } catch {}
+  }
+}
+
+document.querySelectorAll('.navbtn').forEach((btn) => {
+  btn.addEventListener('click', () => switchView(btn.dataset.nav));
+});
 
 function avatarNode(acc, cls = 'avatar') {
   const box = document.createElement('div');
@@ -121,13 +152,20 @@ async function openAccount(id) {
   const acc = state.accounts.find((a) => a.id === id);
   if (!acc) return;
 
+  const prevActive = state.active;
   // Swap the viewport before resolving the exit. A country that has never been
   // verified has to be scraped and probed first, which takes seconds, and a click
   // that shows nothing for that long reads as a dead button.
   state.active = id;
+  if (prevActive && prevActive !== id) {
+    window.api.mediaView(prevActive, 0).catch(() => {});
+  }
   renderList();
   $('title').textContent = acc.name;
   const host = $('view');
+  if (state.view) {
+    try { state.view.remove(); } catch {}
+  }
   host.textContent = '';
   state.view = null;
 
@@ -172,6 +210,17 @@ async function openAccount(id) {
   wv.addEventListener('did-fail-load', (e) => {
     if (e.isMainFrame && e.errorCode !== -3) showStatus(`load failed: ${e.errorDescription}`, true);
   });
+  const registerView = () => {
+    try {
+      const wid = wv.getWebContentsId();
+      if (wid) window.api.mediaView(id, wid).catch(() => {});
+    } catch {}
+  };
+  wv.addEventListener('dom-ready', registerView);
+  try {
+    const wid = wv.getWebContentsId();
+    if (wid) window.api.mediaView(id, wid).catch(() => {});
+  } catch {}
   state.view = wv;
   host.appendChild(wv);
 }
@@ -1040,8 +1089,30 @@ $('updateLater').addEventListener('click', async () => {
 
 window.api.onUpdate(renderUpdate);
 
+window.MuseApp = {
+  state,
+  el,
+  avatarNode,
+  textInput,
+  field,
+  showModal,
+  hideModal,
+  showToast,
+  refresh,
+  renderList,
+  openAccount,
+  reloadAccount,
+  openSettings,
+  switchView,
+  showStatus,
+};
+
 (async function boot() {
   await refresh();
+  const savedNav = (() => {
+    try { return localStorage.getItem('muse.nav') || 'accounts'; } catch { return 'accounts'; }
+  })();
+  if (savedNav && savedNav !== 'accounts') switchView(savedNav);
   const b = await window.api.boot();
   if (b.account) await openAccount(b.account);
   if (b.fullscreen) {

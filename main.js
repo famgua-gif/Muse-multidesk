@@ -1,4 +1,4 @@
-﻿const { app, BrowserWindow, ipcMain, session, shell, dialog, nativeTheme, net } = require('electron');
+﻿const { app, BrowserWindow, ipcMain, session, shell, dialog, nativeTheme, net, webContents } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
 const netTcp = require('node:net');
@@ -16,6 +16,9 @@ const loginurl = require('./src/loginurl');
 const authcookies = require('./src/authcookies');
 const sync = require('./src/sessionimport');
 const { createUpdater } = require('./src/updater');
+const { createMediaIndex } = require('./src/mediaindex');
+const { createMediaDownloader } = require('./src/mediadownload');
+const { MEDIA_SCAN_JS, MEDIA_SCAN_SCROLL_JS, blobGrabJs } = require('./src/mediascan');
 
 // Keep one data folder for both `npm start` and the installed exe, otherwise
 // packaging (productName) would move userData and orphan existing accounts.
@@ -26,6 +29,9 @@ let store = null;
 let pool = null;
 let core = null;               // subscription-backed exits (one sing-box core per country)
 let updater = null;            // GitHub release feed, see src/updater.js
+let mediaIndex = null;         // per-account media index, see src/mediaindex.js
+let mediaDl = null;            // single-worker media download queue
+const mediaViews = new Map();  // account id -> webview webContents id (for blob grabs)
 let coreReady = null;          // resolves when the first subscription parse finishes
 const wired = new Set();      // partitions with download handlers attached
 const creds = new Map();      // partition -> { username, password } for proxy auth
@@ -703,6 +709,124 @@ function ensureOwnSeedFile() {
   return own;
 }
 
+/* ---------- media center (scan + download) ---------- */
+
+function mediaDir() {
+  const base = (store && store.settings().downloads) || app.getPath('downloads');
+  return path.join(base, 'Muse');
+}
+
+function broadcastMedia(payload) {
+  try {
+    if (win && !win.isDestroyed()) win.webContents.send('media:progress', payload);
+  } catch {}
+}
+
+function activeViewWc(accountId) {
+  const wid = mediaViews.get(Number(accountId));
+  if (!wid) return null;
+  const wc = webContents.fromId(wid);
+  return wc && !wc.isDestroyed() ? wc : null;
+}
+
+async function grabBlob(accountId, url) {
+  const wc = activeViewWc(accountId);
+  if (!wc) return { ok: false, error: 'Buka akun ini di tab Akun dulu untuk mengunduh media blob.' };
+  try {
+    return await withTimeout(wc.executeJavaScript(blobGrabJs(url), true), 120000, () => ({ ok: false, error: 'timeout' }));
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e).slice(0, 160) };
+  }
+}
+
+// Open the account's real partition in a hidden window, scroll its media list,
+// and merge whatever mounts into the index. Proxy setup runs first so a scan
+// never leaves from the real connection on an account nobody opened yet.
+async function scanHiddenAccount(id) {
+  const acc = store && store.get(id);
+  if (!acc) return { accountId: id, added: 0, total: 0, error: 'Akun tidak ditemukan.' };
+  let proxy = null;
+  try {
+    proxy = await applyProxy(id);
+  } catch (e) {
+    proxy = { ok: false, error: (e && e.message) || String(e) };
+  }
+  if (proxy && proxy.ok === false) {
+    return { accountId: id, added: 0, total: mediaIndex.list(id).length, error: proxy.error || 'Exit belum siap.' };
+  }
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const hidden = new BrowserWindow({
+    show: false,
+    width: 1280,
+    height: 860,
+    skipTaskbar: true,
+    backgroundColor: '#12131a',
+    webPreferences: {
+      partition: partitionOf(id),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: true,
+      backgroundThrottling: false,
+    },
+  });
+  try {
+    hidden.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  } catch {}
+  try {
+    const loaded = new Promise((resolve) => {
+      let done = false;
+      const finish = (v) => {
+        if (done) return;
+        done = true;
+        resolve(v);
+      };
+      hidden.webContents.once('did-finish-load', () => finish(true));
+      hidden.webContents.once('did-fail-load', (_e, code) => {
+        if (code !== -3) finish(false);
+      });
+      setTimeout(() => finish(false), 32000);
+    });
+    await hidden.loadURL(MUSE).catch(() => {});
+    await loaded;
+    await sleep(3500);
+    const found = await withTimeout(
+      hidden.webContents.executeJavaScript(MEDIA_SCAN_SCROLL_JS, true),
+      45000,
+      () => new Error('Scan terlalu lama.')
+    );
+    const res = mediaIndex.merge(id, Array.isArray(found) ? found : []);
+    return {
+      accountId: id,
+      added: res.added,
+      total: res.total,
+      found: Array.isArray(found) ? found.length : 0,
+    };
+  } catch (e) {
+    return {
+      accountId: id,
+      added: 0,
+      total: mediaIndex.list(id).length,
+      error: String((e && e.message) || e).slice(0, 180),
+    };
+  } finally {
+    try {
+      if (!hidden.isDestroyed()) hidden.destroy();
+    } catch {}
+  }
+}
+
+function mediaListPayload() {
+  const accounts = store.list();
+  const items = [];
+  const rows = [];
+  for (const a of accounts) {
+    const list = mediaIndex.list(a.id);
+    rows.push({ id: a.id, name: a.name, count: list.length });
+    for (const m of list) items.push({ ...m, accountId: a.id, accountName: a.name });
+  }
+  return { items, accounts: rows, total: items.length, dir: mediaDir() };
+}
+
 function registerIpc() {
   ipcMain.handle('accounts:list', () => {
     // Legacy accounts (created before regions) get a country on first refresh,
@@ -947,6 +1071,69 @@ function registerIpc() {
   });
 
   ipcMain.handle('app:shortcut', (_e, id) => desktopShortcut(id));
+
+  /* ---------- media center IPC ---------- */
+  ipcMain.handle('media:list', () => mediaListPayload());
+  ipcMain.handle('media:dir', () => mediaDir());
+  ipcMain.handle('media:clear', (_e, id) => {
+    if (id === undefined || id === null || id === '') mediaIndex.clear();
+    else mediaIndex.clear(id);
+    return mediaListPayload();
+  });
+  ipcMain.handle('media:view', (_e, id, wcId) => {
+    const key = Number(id);
+    const wid = Number(wcId) || 0;
+    if (!key) return false;
+    if (wid) mediaViews.set(key, wid);
+    else if (mediaViews.get(key) === wid || !wid) mediaViews.delete(key);
+    return true;
+  });
+  ipcMain.handle('media:scanPage', async (_e, id) => {
+    const wc = activeViewWc(id);
+    if (!wc) return { ok: false, error: 'Buka akun ini dulu di tab Akun.' };
+    try {
+      const found = await withTimeout(
+        wc.executeJavaScript(MEDIA_SCAN_JS, true),
+        15000,
+        () => new Error('Halaman tidak menjawab.')
+      );
+      const res = mediaIndex.merge(id, Array.isArray(found) ? found : []);
+      return { ok: true, added: res.added, total: res.total, items: mediaIndex.list(id) };
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e).slice(0, 180) };
+    }
+  });
+  ipcMain.handle('media:scanAll', async (e, ids) => {
+    const accounts = store.list();
+    const want =
+      Array.isArray(ids) && ids.length
+        ? accounts.filter((a) => ids.map(Number).includes(Number(a.id))).map((a) => a.id)
+        : accounts.map((a) => a.id);
+    const results = [];
+    const send = (p) => {
+      try {
+        e.sender.send('media:progress', p);
+      } catch {}
+    };
+    for (let i = 0; i < want.length; i++) {
+      const accountId = want[i];
+      send({ phase: 'scan', status: 'start', accountId, index: i, total: want.length });
+      const r = await scanHiddenAccount(accountId);
+      results.push(r);
+      send({ phase: 'scan', status: 'done', ...r, index: i, total: want.length });
+    }
+    return { ok: true, results, ...mediaListPayload() };
+  });
+  ipcMain.handle('media:download', (_e, items) => mediaDl.enqueue(items));
+  ipcMain.handle('media:status', () => (mediaDl ? mediaDl.status() : null));
+  ipcMain.handle('media:openDir', async () => {
+    const dir = mediaDir();
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+    } catch {}
+    const err = await shell.openPath(dir);
+    return { ok: !err, path: dir, error: err || '' };
+  });
 }
 
 app.on('login', (event, webContents, _details, authInfo, callback) => {
@@ -1327,6 +1514,16 @@ async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
 }
 
 function popupHandler(wc) {
+  // Only real account partitions get the browser hand-off. AI-room webviews on
+  // their own `persist:airoom_*` partitions need normal in-app popups for
+  // provider login (Google/Microsoft OAuth) without being pushed to a browser.
+  const isAccountSession = () => {
+    try {
+      return accountIdOfSession(wc.session) !== null;
+    } catch {
+      return false;
+    }
+  };
   // Hands off to a real browser when a sign-in page is about to load. Some
   // providers open the popup straight on the IdP, others open a plain window and
   // navigate it later, and a server redirect can land on the IdP too - so all
@@ -1352,7 +1549,7 @@ function popupHandler(wc) {
     // window that can actually complete it. No throwaway window - go straight
     // to the browser. The provider's Firebase handler is the window's first
     // URL, before the redirect to Google, so it is the same handoff.
-    if (loginInBrowser() && (isLoginUrl(url) || isAuthPopupUrl(url))) {
+    if (isAccountSession() && loginInBrowser() && (isLoginUrl(url) || isAuthPopupUrl(url))) {
       handoff(url);
       return { action: 'deny' };
     }
@@ -1381,7 +1578,7 @@ function popupHandler(wc) {
     // Either way the window is useless once the browser takes over, so it is
     // closed instead of left behind holding a dead page.
     const intercept = (e, u) => {
-      if (!loginInBrowser() || !(isLoginUrl(u) || isAuthPopupUrl(u))) return;
+      if (!isAccountSession() || !loginInBrowser() || !(isLoginUrl(u) || isAuthPopupUrl(u))) return;
       e.preventDefault();
       if (moved) return;
       moved = true;
@@ -1471,6 +1668,13 @@ app.whenReady().then(() => {
         if (!w.isDestroyed()) w.webContents.send(channel, payload);
       }
     },
+  });
+  mediaIndex = createMediaIndex(path.join(app.getPath('userData'), 'media.json'));
+  mediaDl = createMediaDownloader({
+    getDir: () => (store.settings().downloads || app.getPath('downloads')),
+    getSession: (id) => (id ? wireDownloads(Number(id)) : null),
+    resolveBlob: (id, url) => grabBlob(id, url),
+    onEvent: (payload) => broadcastMedia(payload),
   });
   updater.start();
   createWindow();
