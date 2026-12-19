@@ -59,7 +59,7 @@ function toCdpCookie(c) {
 const domainWanted = (host, domains) =>
   domains.some((d) => host === d || host.endsWith('.' + d));
 
-async function open({ browserId, profileDir, url, cookies = [], domains = DEFAULT_DOMAINS, seed = null }) {
+async function open({ browserId, profileDir, url, cookies = [], domains = DEFAULT_DOMAINS, origins = DEFAULT_ORIGINS, seed = null }) {
   const found = detectBrowsers();
   const target = browserId ? found.find((b) => b.id === browserId) : found[0];
   if (!target) throw new Error('no installed Chromium browser to sign in with');
@@ -223,7 +223,7 @@ async function open({ browserId, profileDir, url, cookies = [], domains = DEFAUL
         .map(toElectronCookie)
         .filter(Boolean);
       const storage = {};
-      for (const origin of DEFAULT_ORIGINS) {
+      for (const origin of origins) {
         try {
           const items = await client.send('Storage.getDOMStorageItems', {
             storageId: { origin, isLocalStorage: true },

@@ -11,6 +11,7 @@
     activeId: null,
     running: false,
     stop: false,
+    humanQueue: [], // user messages typed while a session is already running
     views: new Map(), // participant id -> webview element
   };
 
@@ -232,7 +233,7 @@
         M.field('Selector input', inputIn),
         M.field('Selector tombol kirim', sendIn),
         M.field('Selector jawaban AI', msgIn),
-        M.el('div', 'hint', 'Login dilakukan manual di layar webview; sesi tersimpan permanen di partisi khusus peserta ini.')
+        M.el('div', 'hint', 'Login/sign-in (termasuk Google) dibuka di browser asli seperti Brave agar bisa pilih akun Google yang sudah login di sana; sesinya disalin kembali ke peserta ini.')
       );
       const actions = M.el('div', 'actions');
       const cancel = M.el('button', 'ghost', 'Batal');
@@ -361,7 +362,7 @@
     }
     for (const e of room.log) {
       const item = document.createElement('div');
-      item.className = 'log-entry' + (e.pending ? ' pending' : '') + (e.error ? ' error' : '');
+      item.className = 'log-entry' + (e.pending ? ' pending' : '') + (e.error ? ' error' : '') + (e.kind === 'human' ? ' human' : '');
       item.dataset.logId = e.id;
       const head = document.createElement('div');
       head.className = 'log-head';
@@ -370,7 +371,12 @@
       who.textContent = e.who;
       const meta = document.createElement('span');
       meta.className = 'log-meta';
-      meta.textContent = `${modeName(e.mode)} · r${e.round || 1}`;
+      meta.textContent =
+        e.kind === 'human'
+          ? 'Kamu'
+          : !e.round || e.round < 1
+            ? `${modeName(e.mode)} · obrolan`
+            : `${modeName(e.mode)} · r${e.round}`;
       head.append(who, meta);
       const text = document.createElement('div');
       text.className = 'log-text';
@@ -441,6 +447,199 @@
     $('roomStart').disabled = on;
     $('roomAddMuse').disabled = on;
     $('roomReload').disabled = false;
+  }
+
+  function currentMode() {
+    const v = $('roomMode')?.value;
+    return ['debat', 'kolaborasi', 'revisi'].includes(v) ? v : 'debat';
+  }
+
+  const normalizeTag = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  function aliasesFor(p) {
+    const set = new Set();
+    const add = (s) => {
+      const n = normalizeTag(s);
+      if (n) set.add(n);
+    };
+    add(p.name);
+    add(p.provider);
+    add(p.short);
+    add(shortOf(p.name));
+    if (p.name) add(String(p.name).split(/\s+/)[0]);
+    const def = p.provider ? window.MuseRoomAdapters.providerById(p.provider) : null;
+    if (def) {
+      add(def.id);
+      add(def.name);
+      add(def.short);
+    }
+    return [...set];
+  }
+
+  // Returns participants explicitly addressed with @name / @semua.
+  function resolveTargets(text) {
+    const tokens = [...String(text || '').matchAll(/@([A-Za-z0-9_.-]+)/g)].map((m) => m[1]);
+    if (!tokens.length) return { tokens, targets: [], explicit: false };
+    const hit = new Set();
+    for (const tok of tokens) {
+      const t = normalizeTag(tok);
+      if (!t) continue;
+      if (['semua', 'all', 'semuaai', 'team', 'tim'].includes(t)) {
+        for (const p of room.participants) hit.add(p.id);
+        continue;
+      }
+      for (const p of room.participants) {
+        if (aliasesFor(p).some((a) => a === t || (t.length >= 3 && a.startsWith(t)))) hit.add(p.id);
+      }
+    }
+    return { tokens, targets: room.participants.filter((p) => hit.has(p.id)), explicit: true };
+  }
+
+  function buildChatPrompt(target, userText) {
+    const ctx = room.log
+      .filter((e) => !e.pending && e.kind !== 'human' && String(e.text || '').trim())
+      .slice(-12)
+      .map((e) => `- ${e.who}: ${String(e.text).replace(/\s+/g, ' ').slice(0, 1200)}`)
+      .join('\n');
+    return (
+      `[Ruang AI · Obrolan grup]\nPercakapan terakhir:\n${ctx || '(belum ada)'}\n\n` +
+      `Pesan pengguna untukmu (${target.name}): ${userText}\n\n` +
+      `Jawab langsung sebagai ${target.name} dalam bahasa yang dipakai pengguna. ` +
+      `Tanggapi pesan pengguna dan konteks obrolan; jangan mengulang ucapan peserta lain mentah-mentah.`
+    );
+  }
+
+  async function askParticipant(p, prompt, meta = {}) {
+    const wv = room.views.get(p.id);
+    const entry = {
+      id: uid('log'),
+      at: Date.now(),
+      who: p.name,
+      kind: p.kind,
+      round: meta.round || 0,
+      mode: meta.mode || currentMode(),
+      prompt: meta.showPrompt === false ? '' : prompt,
+      text: '',
+      pending: true,
+    };
+    try {
+      showParticipant(p.id);
+      if (!wv) throw new Error('Webview peserta tidak tersedia.');
+      $('roomStatus').textContent = `${p.name} · menunggu halaman siap…`;
+      await ensureReady(wv);
+      if (room.stop) throw new Error('Dibatalkan.');
+      room.log.push(entry);
+      room.log = room.log.slice(-MAX_LOG);
+      renderLog();
+      $('roomStatus').textContent = `${p.name} · mengetik…`;
+      const adapter = window.MuseRoomAdapters.createAdapter(p);
+      const reply = await adapter.ask(wv, prompt, {
+        timeout: 180000,
+        isCancelled: () => room.stop,
+        onUpdate: (text) => {
+          entry.text = text;
+          updateLiveEntry(entry);
+        },
+      });
+      entry.text = String(reply || '').trim() || '(jawaban kosong)';
+      entry.pending = false;
+    } catch (e) {
+      entry.pending = false;
+      if (room.stop) {
+        entry.text = '(dihentikan)';
+      } else {
+        const msg = String(e && e.message ? e.message : e);
+        if (!room.log.includes(entry)) {
+          room.log.push(entry);
+          room.log = room.log.slice(-MAX_LOG);
+        }
+        entry.error = true;
+        entry.text = 'Gagal: ' + msg;
+        window.MuseApp?.showToast(`${p.name}: ${msg}`, 'bad');
+      }
+    }
+    saveLog();
+    renderLog();
+    return entry;
+  }
+
+  async function replyTargets(job) {
+    const replies = [];
+    for (const p of job.targets) {
+      if (room.stop) break;
+      const prompt = buildChatPrompt(p, job.text);
+      const entry = await askParticipant(p, prompt, { mode: job.entry.mode, round: 0, showPrompt: false });
+      replies.push(entry);
+    }
+    return { human: job.entry, replies };
+  }
+
+  async function drainQueuedHumans(history, round) {
+    while (room.humanQueue.length && !room.stop) {
+      const job = room.humanQueue.shift();
+      const res = await replyTargets(job);
+      if (history) history.push({ who: 'Pengguna', round: round || 1, text: job.text });
+      for (const rep of res.replies) {
+        if (history && rep.text && !rep.error) history.push({ who: rep.who, round: round || 1, text: rep.text });
+      }
+    }
+  }
+
+  async function runHumanJobs(first) {
+    if (room.running) return;
+    room.running = true;
+    room.stop = false;
+    setRunningUi(true);
+    try {
+      $('roomStatus').textContent = 'Membalas pesan…';
+      if (first) await replyTargets(first);
+      await drainQueuedHumans(null, 1);
+    } finally {
+      room.running = false;
+      room.stop = false;
+      $('roomStatus').textContent = '';
+      setRunningUi(false);
+      saveLog();
+    }
+  }
+
+  async function sendHumanMessage() {
+    const input = $('roomChatInput');
+    const text = input.value.trim();
+    if (!text) return;
+    if (!room.participants.length) {
+      window.MuseApp?.showToast('Tambahkan peserta dulu sebelum ngobrol.', 'bad');
+      return;
+    }
+    const { tokens, targets, explicit } = resolveTargets(text);
+    if (explicit && !targets.length) {
+      window.MuseApp?.showToast(`Peserta ${tokens.map((t) => '@' + t).join(', ')} tidak ada di ruangan.`, 'bad');
+      return;
+    }
+    const list = targets.length ? targets : [room.participants.find((p) => p.id === room.activeId) || room.participants[0]];
+    input.value = '';
+    const entry = {
+      id: uid('log'),
+      at: Date.now(),
+      who: 'Kamu',
+      kind: 'human',
+      round: 0,
+      mode: currentMode(),
+      prompt: '',
+      text,
+      pending: false,
+    };
+    room.log.push(entry);
+    room.log = room.log.slice(-MAX_LOG);
+    saveLog();
+    renderLog();
+    const job = { entry, text, targets: list };
+    if (room.running) {
+      room.humanQueue.push(job);
+      window.MuseApp?.showToast(`Masuk antrean · ${list.map((p) => p.name).join(', ')} akan membalas.`, 'ok');
+      return;
+    }
+    await runHumanJobs(job);
   }
 
   async function runSession() {
@@ -521,9 +720,11 @@
             renderLog();
             if (room.stop) break;
           }
+          await drainQueuedHumans(history, r);
         }
         if (room.stop) break;
       }
+      if (!room.stop) await drainQueuedHumans(history, Math.max(1, rounds));
       if (finishedNormally && !room.stop) {
         M.showToast(`Sesi ${modeName(mode)} selesai (${rounds} ronde).`, 'ok');
       } else if (room.stop) {
@@ -538,7 +739,13 @@
   }
 
   function transcriptText() {
-    return room.log.map((e) => `### ${e.who} (${modeName(e.mode)} · ronde ${e.round || 1})\n${e.text || ''}`).join('\n\n');
+    return room.log
+      .map((e) =>
+        e.kind === 'human'
+          ? `### Kamu\n${e.text || ''}`
+          : `### ${e.who} (${modeName(e.mode)} · ronde ${e.round || 1})\n${e.text || ''}`
+      )
+      .join('\n\n');
   }
 
   function wire() {
@@ -548,7 +755,15 @@
     $('roomStop').addEventListener('click', () => {
       if (!room.running) return;
       room.stop = true;
+      room.humanQueue = [];
       $('roomStatus').textContent = 'Menghentikan…';
+    });
+    $('roomChatSend').addEventListener('click', sendHumanMessage);
+    $('roomChatInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        sendHumanMessage();
+      }
     });
     $('roomReload').addEventListener('click', () => {
       const p = room.participants.find((x) => x.id === room.activeId);
@@ -615,5 +830,5 @@
   loadState();
   wire();
   restore();
-  window.MuseRoom = { state: room, addProvider, addMuse, removeParticipant, runSession, showParticipant };
+  window.MuseRoom = { state: room, addProvider, addMuse, removeParticipant, runSession, showParticipant, sendHumanMessage };
 })();

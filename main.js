@@ -14,6 +14,7 @@ const browsersync = require('./src/browsersync');
 const loginbridge = require('./src/loginbridge');
 const loginurl = require('./src/loginurl');
 const authcookies = require('./src/authcookies');
+const airoom = require('./src/airoom');
 const sync = require('./src/sessionimport');
 const { createUpdater } = require('./src/updater');
 const { createMediaIndex } = require('./src/mediaindex');
@@ -1228,6 +1229,10 @@ function accountIdOfSession(ses) {
   return null;
 }
 
+// AI-room participants have no account row; their browser pick is remembered
+// per partition in a small JSON file next to the account store.
+const airoomBrowsersFile = () => path.join(app.getPath('userData'), 'airoom-browsers.json');
+
 // Which browser the user is actually signed in with is not something the
 // launcher can guess: the browser holding the Facebook/Google session is rarely
 // the first one found on disk, and picking wrong means the provider answers the
@@ -1317,7 +1322,7 @@ ipcMain.handle('bridge:choose', (_e, payload = {}) => {
   return { ok: true };
 });
 
-const bridges = new Map(); // account id -> bridge handle
+const bridges = new Map(); // bridge key -> bridge handle ("acc:<id>" / "ai:<partition>")
 // A page that fires Connect three times opens three windows before the first
 // one has even started. This holds the account while the launch is in flight so
 // the duplicates die there instead of racing each other for the profile folder.
@@ -1338,31 +1343,34 @@ const bridgeStarting = new Set();
 // backed out of the picker.
 async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
   const url = returnUrl(idpUrl, fromUrl);
-  const accId = accountIdOfSession(sesObj);
-  if (accId === null) {
+  const aiKey = airoom.isSession(sesObj) ? airoom.partitionKey(sesObj) : '';
+  const accId = aiKey ? null : accountIdOfSession(sesObj);
+  if (accId === null && !aiKey) {
     shell.openExternal(url).catch(() => {});
     popupLog('bridge no account -> system browser');
     return 'system browser';
   }
+  const bridgeKey = aiKey ? `ai:${aiKey}` : `acc:${accId}`;
+  const tag = aiKey ? `ai=${aiKey}` : `acc=${accId}`;
 
   // A page that pushes Connect twice, or opens a popup that redirects once
   // more, would otherwise launch two browsers on the same profile - and the
   // second launch rebuilds the folder under the window the first one is using.
   // A window opened seconds ago is that duplicate; an older one belongs to an
   // earlier Connect and gets replaced.
-  const previous = bridges.get(accId);
+  const previous = bridges.get(bridgeKey);
   if (previous && !previous.isClosed() && Date.now() - (previous.startedAt || 0) < 20000) {
-    popupLog(`bridge already open acc=${accId} ${previous.browserName} - duplicate ignored`);
+    popupLog(`bridge already open ${tag} ${previous.browserName} - duplicate ignored`);
     return previous.browserName;
   }
   if (previous) {
     try {
       previous.close();
     } catch {}
-    bridges.delete(accId);
+    bridges.delete(bridgeKey);
   }
-  if (bridgeStarting.has(accId)) {
-    popupLog(`bridge starting acc=${accId} - duplicate ignored`);
+  if (bridgeStarting.has(bridgeKey)) {
+    popupLog(`bridge starting ${tag} - duplicate ignored`);
     return null;
   }
 
@@ -1373,19 +1381,20 @@ async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
     return 'system browser';
   }
 
-  const acc = store.get(accId);
+  const acc = aiKey ? null : store.get(accId);
   // Held from the first ask until the window exists, so a page that fires
   // Connect again while the picker is open does not stack a second one.
-  bridgeStarting.add(accId);
+  bridgeStarting.add(bridgeKey);
 
-  let picked = browserRef(acc && acc.loginBrowser, found);
+  const remembered = aiKey ? airoom.getPref(airoomBrowsersFile(), aiKey) : acc && acc.loginBrowser;
+  let picked = browserRef(remembered, found);
   if (picked) {
-    popupLog(`bridge remembered ${picked.browser.name}/${picked.profile} acc=${accId}`);
+    popupLog(`bridge remembered ${picked.browser.name}/${picked.profile} ${tag}`);
   } else {
     const answer = await askLoginBrowser(acc, found);
     if (!answer) {
-      bridgeStarting.delete(accId);
-      popupLog(`bridge picker cancelled acc=${accId}`);
+      bridgeStarting.delete(bridgeKey);
+      popupLog(`bridge picker cancelled ${tag}`);
       return null;
     }
     picked = browserRef(`${answer.browserId}|${answer.profile}`, found);
@@ -1395,25 +1404,36 @@ async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
       picked = { browser: first, profile: best ? best.profile : null };
     }
     if (answer.remember && picked.profile) {
+      const ref = `${picked.browser.id}|${picked.profile}`;
       try {
-        store.update(accId, { loginBrowser: `${picked.browser.id}|${picked.profile}` });
+        if (aiKey) airoom.setPref(airoomBrowsersFile(), aiKey, ref);
+        else store.update(accId, { loginBrowser: ref });
       } catch {}
     }
   }
+
+  const domains = aiKey ? airoom.DOMAINS : browsersync.DEFAULT_DOMAINS;
+  const origins = aiKey ? airoom.ORIGINS : browsersync.DEFAULT_ORIGINS;
+  const sigOf = (jar) => (aiKey ? airoom.signature(jar) : sessionSignature(jar));
 
   let cookies = [];
   try {
     const raw = await sesObj.cookies.get({});
     cookies = raw.filter((c) => {
       const host = String(c.domain || '').replace(/^\./, '');
-      return browsersync.DEFAULT_DOMAINS.some((d) => host === d || host.endsWith('.' + d));
+      return domains.some((d) => host === d || host.endsWith('.' + d));
     });
   } catch {}
 
-  // One profile per account and browser, not one per account: a shared profile
-  // would let the previous account's session answer for the next one, and
+  // One profile per account/partition and browser, not one per browser: a
+  // shared profile would let an earlier session answer for the next one, and
   // switching the remembered browser must not reuse the old folder either.
-  const profileDir = path.join(app.getPath('userData'), 'bridge', picked.browser.id, `acc_${accId}`);
+  const profileDir = path.join(
+    app.getPath('userData'),
+    'bridge',
+    picked.browser.id,
+    aiKey || `acc_${accId}`
+  );
   // The chosen profile is the seed. It is the one the user actually signs in
   // with, so it carries the history Google wants and whatever provider session
   // is still alive.
@@ -1428,37 +1448,38 @@ async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
       url,
       cookies,
       seed: seedProfile ? { userData: picked.browser.userData, profile: seedProfile } : null,
+      ...(aiKey ? { domains, origins } : {}),
     });
   } catch (e) {
-    bridgeStarting.delete(accId);
+    bridgeStarting.delete(bridgeKey);
     throw e;
   }
-  bridges.set(accId, bridge);
-  bridgeStarting.delete(accId);
+  bridges.set(bridgeKey, bridge);
+  bridgeStarting.delete(bridgeKey);
   popupLog(
-    `bridge ${picked.browser.name}/${picked.profile} acc=${accId} injected=${bridge.injected}/${bridge.requested} seeded=${bridge.seeded} session_at_start=${authcookies.namesOf(cookies).join(',') || 'none'} profile=${profileDir}`
+    `bridge ${picked.browser.name}/${picked.profile} ${tag} injected=${bridge.injected}/${bridge.requested} seeded=${bridge.seeded} session_at_start=${aiKey ? `${cookies.length} cookies` : authcookies.namesOf(cookies).join(',') || 'none'} profile=${profileDir}`
   );
   // A bridge that carries no session will be sent to the provider's sign-in
   // page, and those pages ask Google, which refuses. Say it here rather than in
   // a screenshot from the user.
-  if (!bridge.injected) popupLog(`bridge WARN no cookie landed in the profile acc=${accId}`);
+  if (!bridge.injected) popupLog(`bridge WARN no cookie landed in the profile ${tag}`);
 
   // Watch for the rest of the window's life, not until the first pull. A login
   // can land late (a password, then 2FA, then an OAuth consent), and a second
   // integration can be connected from the same window - both only arrive after
   // the first one. The signature of the session cookies is what gets compared,
   // so a poll that finds nothing new costs one DevTools call and no write.
-  let lastSig = sessionSignature(cookies);
+  let lastSig = sigOf(cookies);
   let pulls = 0;
   let flagged = '';
   const timer = setInterval(async () => {
     if (bridge.isClosed()) {
       clearInterval(timer);
-      if (bridges.get(accId) === bridge) bridges.delete(accId);
+      if (bridges.get(bridgeKey) === bridge) bridges.delete(bridgeKey);
       if (!pulls) {
-        popupLog(`bridge closed with no session acc=${accId}`);
+        popupLog(`bridge closed with no session ${tag}`);
       } else {
-        popupLog(`bridge closed after ${pulls} pull(s) acc=${accId}`);
+        popupLog(`bridge closed after ${pulls} pull(s) ${tag}`);
       }
       return;
     }
@@ -1469,7 +1490,7 @@ async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
       const where = await bridge.url();
       if (/accounts\.google\./i.test(where) && /reject|may not be secure|signin\/rejected/i.test(where)) {
         flagged = 'rejected';
-        popupLog(`bridge google rejected acc=${accId} ${where.slice(0, 200)}`);
+        popupLog(`bridge google rejected ${tag} ${where.slice(0, 200)}`);
       }
     }
     let snap;
@@ -1478,30 +1499,48 @@ async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
     } catch {
       return;
     }
-    const sig = sessionSignature(snap.cookies);
+    const sig = sigOf(snap.cookies);
     if (!sig || sig === lastSig) return;
     lastSig = sig;
     try {
-      const report = await sync.apply(app.getPath('userData'), accId, sesObj, snap);
+      let report;
+      if (aiKey) {
+        report = { cookies: await sync.importCookies(sesObj, snap.cookies), storage: { origins: [] } };
+      } else {
+        report = await sync.apply(app.getPath('userData'), accId, sesObj, snap);
+      }
       try {
         await sesObj.cookies.flushStore();
       } catch {}
-      const acc = store.get(accId);
-      applyFingerprint(accId, regionOf(acc && acc.region)).catch(() => {});
+      if (!aiKey) {
+        const acc = store.get(accId);
+        applyFingerprint(accId, regionOf(acc && acc.region)).catch(() => {});
+      }
       const landed = report && report.cookies ? report.cookies.set : 0;
       const failed = report && report.cookies ? report.cookies.failed : 0;
       pulls++;
       popupLog(
-        `bridge re-pulled acc=${accId} #${pulls} landed=${landed} failed=${failed} session=${authcookies.namesOf(snap.cookies).join(',')}`
+        `bridge re-pulled ${tag} #${pulls} landed=${landed} failed=${failed} session=${aiKey ? `${(snap.cookies || []).length} cookies` : authcookies.namesOf(snap.cookies).join(',')}`
       );
-      // The page that started the flow is the one holding the account session;
-      // the signpost popup shares the session but is not a muse page.
-      for (const w of BrowserWindow.getAllWindows()) {
-        if (w.isDestroyed()) continue;
-        if (w.webContents.session !== sesObj) continue;
-        if (!/^https?:\/\//i.test(w.webContents.getURL() || '')) continue;
-        w.webContents.reload();
-        break;
+      if (aiKey) {
+        // AI-room webviews are guest contents with no window, so BrowserWindow
+        // iteration would miss the page that has to reload.
+        for (const w of webContents.getAllWebContents()) {
+          if (w.isDestroyed()) continue;
+          if (w.session !== sesObj) continue;
+          if (!/^https?:\/\//i.test(w.getURL() || '')) continue;
+          w.reload();
+        }
+      } else {
+        // The page that started the flow is the one holding the account session;
+        // the signpost popup shares the session but is not a muse page.
+        for (const w of BrowserWindow.getAllWindows()) {
+          if (w.isDestroyed()) continue;
+          if (w.webContents.session !== sesObj) continue;
+          if (!/^https?:\/\//i.test(w.webContents.getURL() || '')) continue;
+          w.webContents.reload();
+          break;
+        }
       }
     } catch (e) {
       popupLog(`bridge apply failed ${e.message}`);
@@ -1514,9 +1553,9 @@ async function startBridgeLogin(sesObj, idpUrl, fromUrl) {
 }
 
 function popupHandler(wc) {
-  // Only real account partitions get the browser hand-off. AI-room webviews on
-  // their own `persist:airoom_*` partitions need normal in-app popups for
-  // provider login (Google/Microsoft OAuth) without being pushed to a browser.
+  // Muse account partitions and AI-room provider partitions both hand sign-in
+  // to a real browser. AI-room participants carry no account row, so the
+  // partition name is the key; account lookups stay as they were.
   const isAccountSession = () => {
     try {
       return accountIdOfSession(wc.session) !== null;
@@ -1524,6 +1563,14 @@ function popupHandler(wc) {
       return false;
     }
   };
+  const isAiRoom = () => {
+    try {
+      return airoom.isSession(wc.session);
+    } catch {
+      return false;
+    }
+  };
+  const canBridge = () => (isAccountSession() || isAiRoom()) && loginInBrowser();
   // Hands off to a real browser when a sign-in page is about to load. Some
   // providers open the popup straight on the IdP, others open a plain window and
   // navigate it later, and a server redirect can land on the IdP too - so all
@@ -1549,7 +1596,7 @@ function popupHandler(wc) {
     // window that can actually complete it. No throwaway window - go straight
     // to the browser. The provider's Firebase handler is the window's first
     // URL, before the redirect to Google, so it is the same handoff.
-    if (isAccountSession() && loginInBrowser() && (isLoginUrl(url) || isAuthPopupUrl(url))) {
+    if (canBridge() && (isLoginUrl(url) || isAuthPopupUrl(url))) {
       handoff(url);
       return { action: 'deny' };
     }
@@ -1578,7 +1625,7 @@ function popupHandler(wc) {
     // Either way the window is useless once the browser takes over, so it is
     // closed instead of left behind holding a dead page.
     const intercept = (e, u) => {
-      if (!isAccountSession() || !loginInBrowser() || !(isLoginUrl(u) || isAuthPopupUrl(u))) return;
+      if (!canBridge() || !(isLoginUrl(u) || isAuthPopupUrl(u))) return;
       e.preventDefault();
       if (moved) return;
       moved = true;
@@ -1598,8 +1645,31 @@ function popupHandler(wc) {
   });
 }
 
+// AI-room webviews often navigate the main frame straight to the IdP instead
+// of opening a popup. Only their `persist:airoom_*` partitions are intercepted:
+// account pages keep their own in-app sign-in flow.
+function attachAiRoomMainHandoff(wc) {
+  const intercept = (e, u) => {
+    let ai = false;
+    try {
+      ai = airoom.isSession(wc.session);
+    } catch {}
+    if (!ai || !loginInBrowser() || !(isLoginUrl(u) || isAuthPopupUrl(u))) return;
+    e.preventDefault();
+    const fromUrl = wc.getURL();
+    popupLog(`bridge ai-room nav ${String(u).slice(0, 200)} from ${String(fromUrl).slice(0, 160)}`);
+    startBridgeLogin(wc.session, u, fromUrl).catch((e2) =>
+      popupLog(`bridge failed ${e2.message}`)
+    );
+  };
+  wc.on('will-navigate', intercept);
+  wc.on('will-redirect', intercept);
+}
+
 app.on('web-contents-created', (_e, wc) => {
-  if (wc.getType() === 'webview') popupHandler(wc);
+  if (wc.getType() !== 'webview') return;
+  popupHandler(wc);
+  attachAiRoomMainHandoff(wc);
 });
 
 // A dead upstream socket must never surface as a crash dialog. Chromium already

@@ -29,6 +29,8 @@ It is a **session isolator plus a proxy client**. If you point an account at a p
 - **Proxy dites dulu, bukan ditebak.** Tombol Test nembak request beneran lewat sesi akun itu dan balikin latency, protokol, exit IP, negara.
 - **Scan Clash sekali klik.** Nyisir 127.0.0.1:7890–7899, bedain HTTP vs SOCKS5, chip hasilnya langsung ngisi field.
 - **Satu klik per akun.** Tiap akun bisa punya shortcut `.lnk` sendiri: dobel klik → langsung masuk akun itu, fullscreen kalau mau.
+- **Ruang AI + pusat unduhan.** Ngobrol bareng peserta AI pakai `@Nama` / `@semua` (termasuk ikut nimbrung sebagai manusia), dan kelola unduhan media lintas akun dari satu tempat.
+- **Login lewat browser asli.** Sign-in Google/OAuth di akun Muse maupun peserta Ruang AI dibuka di Brave/Chrome yang sudah login; sesinya disalin otomatis balik ke partisi aplikasi.
 - **Tanpa cloud.** Semua data di `%APPDATA%\muse-launcher-desktop`. Nggak ada telemetry, nggak ada akun pihak ketiga, nggak ada server.
 
 ## Install (pengguna biasa)
@@ -37,8 +39,8 @@ Download dari [Releases](../../releases), ada dua bentuk:
 
 | File | Cara pakai |
 |---|---|
-| `Muse-Multidesk-Setup-1.0.1.exe` | Installer. Dobel klik → pilih folder kalau mau → install → shortcut muncul di Desktop + Start Menu. Bisa di-uninstall lewat *Add or remove programs*. |
-| `Muse-Multidesk-Portable-1.0.1.exe` | Portable. Dobel klik langsung jalan, nggak install apa-apa, nggak ada entri registry. Cocok buat flashdisk. |
+| `Muse-Multidesk-Setup-1.1.1.exe` | Installer. Dobel klik → pilih folder kalau mau → install → shortcut muncul di Desktop + Start Menu. Bisa di-uninstall lewat *Add or remove programs*. |
+| `Muse-Multidesk-Portable-1.1.1.exe` | Portable. Dobel klik langsung jalan, nggak install apa-apa, nggak ada entri registry. Cocok buat flashdisk. |
 
 Nggak perlu Node.js, nggak perlu `npm install` — Electron udah dibundel di dalamnya.
 

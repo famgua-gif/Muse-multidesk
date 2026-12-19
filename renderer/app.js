@@ -251,8 +251,12 @@ function showPick(payload) {
   const result = $('pickResult');
   result.textContent = '';
   result.className = 'result';
-  const who = payload.accountName ? `akun ${payload.accountName}` : 'akun ini';
-  $('pickHint').textContent = `Pilih browser yang sudah login ke layanan yang mau dihubungkan ke ${who}.`;
+  const who = payload.accountId == null
+    ? 'ruang AI'
+    : `akun ${payload.accountName || '(tanpa nama)'}`;
+  $('pickHint').textContent = payload.accountId == null
+    ? 'Pilih browser yang sudah login ke Google/layanan AI (misalnya Brave). Sesi login dari browser itu disalin ke peserta ruang AI.'
+    : `Pilih browser yang sudah login ke layanan yang mau dihubungkan ke ${who}.`;
 
   const browsers = Array.isArray(payload.browsers) ? payload.browsers : [];
   const options = [];

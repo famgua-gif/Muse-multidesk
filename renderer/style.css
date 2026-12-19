@@ -536,6 +536,15 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 #roomStage webview { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
 #roomStage webview.offstage { visibility: hidden; pointer-events: none; z-index: 0; }
 #roomStage webview.onstage { visibility: visible; z-index: 2; }
+#roomChatRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--line);
+  background: var(--panel);
+}
+#roomChatRow input { flex: 1; min-width: 0; }
 #roomEmpty {
   position: absolute;
   inset: 0;
@@ -578,6 +587,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .log-entry .log-who { font-weight: 700; font-size: 11.5px; }
 .log-entry .log-meta { color: var(--muted); font-size: 10.5px; margin-left: auto; }
 .log-entry .log-text { white-space: pre-wrap; word-break: break-word; color: var(--text); line-height: 1.5; }
+.log-entry.human {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  background: color-mix(in srgb, var(--accent) 10%, var(--panel-2));
+}
+.log-entry.human .log-who { color: var(--accent); }
 .log-entry.pending { border-style: dashed; }
 .log-entry.error { border-color: color-mix(in srgb, var(--danger) 45%, var(--line)); }
 .log-entry.error .log-text { color: var(--danger); }
